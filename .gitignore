@@ -1,0 +1,43 @@
+# macOS & Xcode / SwiftPM / JetBrains / Gradle artifacts
+.DS_Store
+*.xcuserstate
+xcuserdata/
+swift-cache/
+mac-app/swift-app-cache/
+form.ready
+mac-app/signed-bundle-path.txt
+
+# Compiled binaries, app bundles & build outputs (>100MB or generated)
+LocalForm
+mac-app/OpenList-QA
+mac-app/OpenList.app/
+ipad-app/.spm-cache/
+ipad-app/.derived-data/
+ipad-app/build/
+ipad-app/build-openlist/
+ipad-app/OpenListiPad/Vendor/OpenList/libopenlist.a
+android-app/.gradle/
+android-app/.kotlin/
+android-app/app/build/
+android-app/local.properties
+android-app/app/src/main/jniLibs/arm64-v8a/libopenlist.so
+*.apk
+*.aab
+*.ipa
+*.mobileprovision
+
+# Bundled large system fonts
+ipad-app/OpenListiPad/Fonts/*.ttf
+android-app/app/src/main/assets/fonts/*.ttf
+
+# Sensitive local credentials & seed runtime databases
+ipad-app/OpenListiPad/SeedData/
+android-app/app/src/main/assets/seed/
+.env
+.env.*
+.dev.vars
+*.db
+*.db-shm
+*.db-wal
+sync_session.json
+admin_password.txt

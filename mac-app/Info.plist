@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>local.openlist.macos</string>
+  <key>CFBundleName</key><string>OpenList</string>
+  <key>CFBundleDisplayName</key><string>OpenList</string>
+  <key>CFBundleExecutable</key><string>OpenList</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>4.2.10</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleIconFile</key><string>OpenList.icns</string>
+  <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key>
+  <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLName</key><string>local.openlist.macos.play</string>
+      <key>CFBundleURLSchemes</key><array><string>openlist-local</string></array>
+    </dict>
+  </array>
+</dict>
+</plist>

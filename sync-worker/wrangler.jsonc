@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "openlist-sync",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-27",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "openlist-sync-db",
+      "database_id": "3688f65a-b4c4-4c02-a814-3d48a252614f"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "openlist.ihtw.me",
+      "custom_domain": true
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+name: OpenListiPad
+options:
+  bundleIdPrefix: com.ihatetheworld
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    from: 1.0.0
+targets:
+  OpenListiPad:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OpenListiPad
+        excludes:
+          - "Vendor/**"
+          - "SeedData/**"
+          - "Fonts/**"
+          - "Info.plist"
+      - path: OpenListiPad/SeedData
+        type: folder
+        buildPhase: resources
+      - path: OpenListiPad/Fonts
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ihatetheworld.openlist.ipad
+        PRODUCT_NAME: OpenList
+        INFOPLIST_FILE: OpenListiPad/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: OpenListiPad/OpenListiPad-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lopenlist"
+          - "-lsqlite3"
+          - "-lresolv"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SDKROOT: iphoneos
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: W6NQ3G4A96
+        ENABLE_BITCODE: NO
+        SWIFT_VERSION: "5.0"
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
+      - sdk: libresolv.tbd
+      - sdk: libsqlite3.tbd
+      - sdk: Security.framework
+      - sdk: WebKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: Metal.framework
+      - sdk: VideoToolbox.framework

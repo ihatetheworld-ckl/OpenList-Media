@@ -1,0 +1,465 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0390110B25133C153153E0FB /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 00435C3665EF565EDA08A1B2 /* VideoToolbox.framework */; };
+		04EF9DE593355A6E6EAE3F3C /* MPVMetalController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68E21E49829E28F9B520AC48 /* MPVMetalController.swift */; };
+		2B53D0AFEF250108A3853AD0 /* libresolv.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 02EB6CD67B54F4FF577C2763 /* libresolv.tbd */; };
+		3AC81EC3881886FB4D8F78E1 /* MPVPlayerScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D5796564059B130218A03DC /* MPVPlayerScreen.swift */; };
+		3BD236627FDB52250EEA2BCC /* MPVKit in Frameworks */ = {isa = PBXBuildFile; productRef = 8735B20F953A913785F01ED5 /* MPVKit */; };
+		5BAB4056392664C8CB1199EB /* MediaLibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D56B3679FAEDE63D89E81CA5 /* MediaLibraryStore.swift */; };
+		601FEE379BD534ED991219AF /* OpenListiPadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B36D8458B3ADEE18250F2DBC /* OpenListiPadApp.swift */; };
+		6161577327311849467117C3 /* MetalLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0065ADC2ACCD98D9CC3A68 /* MetalLayer.swift */; };
+		6625B21D466DCD47C34D0031 /* SeedData in Resources */ = {isa = PBXBuildFile; fileRef = 159C5CBAECBF4B1ED8587F0B /* SeedData */; };
+		73FCFC90F0C19A75784DCACA /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A0BB60DE760BEE0777B5411B /* Metal.framework */; };
+		75744908063E4FCF98D648D5 /* OpenListClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF0C2C883D62F53A0AF959E5 /* OpenListClient.swift */; };
+		7B2C0EE9764E6E81AA0AE66A /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8F270533EC68C7DA28D7E70E /* AVFoundation.framework */; };
+		B64CF2BF3D49426C1DD213E4 /* NativeMediaViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9560F4183487CBC1A2DF4765 /* NativeMediaViews.swift */; };
+		B738892C63D2548CFA74BB5A /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6FC2FB0472423028725B14E5 /* Security.framework */; };
+		C11B18BACD1548BF511DAF55 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5E4E3944B99CBD1003E0F8F8 /* WebKit.framework */; };
+		C2A9D40605280B8947CF9563 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = CEFBEEE41C38C856CF555DC9 /* libsqlite3.tbd */; };
+		C893CFE8696033AEB219F663 /* OpenListWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 346CC53AA50DDD4D0B5C4E82 /* OpenListWebView.swift */; };
+		DD19082FDEC4A18B55EEE915 /* SyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0AA1E215D0468B4C54F3ECA /* SyncSettingsView.swift */; };
+		DF31FA465034E57FE6DC25E4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5970F330594E5D100E804A19 /* Assets.xcassets */; };
+		E9B3191C77A64CE2DF0C36D2 /* OpenListServerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64F00C534144B3BDF4A638A4 /* OpenListServerManager.swift */; };
+		F11D5DFB322CA9E433BE30EC /* CloudSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB461DCBAED75668D288FBAA /* CloudSyncManager.swift */; };
+		F781DED5D3BB7FF347D09EE6 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = C2B0B1B5BD68A94609092BF3 /* Fonts */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		00435C3665EF565EDA08A1B2 /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
+		02EB6CD67B54F4FF577C2763 /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
+		159C5CBAECBF4B1ED8587F0B /* SeedData */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SeedData; path = OpenListiPad/SeedData; sourceTree = SOURCE_ROOT; };
+		1BBF38BD64AE1305F199FFC4 /* OpenListiPad-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "OpenListiPad-Bridging-Header.h"; sourceTree = "<group>"; };
+		346CC53AA50DDD4D0B5C4E82 /* OpenListWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenListWebView.swift; sourceTree = "<group>"; };
+		5970F330594E5D100E804A19 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		5E4E3944B99CBD1003E0F8F8 /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
+		64F00C534144B3BDF4A638A4 /* OpenListServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenListServerManager.swift; sourceTree = "<group>"; };
+		68E21E49829E28F9B520AC48 /* MPVMetalController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPVMetalController.swift; sourceTree = "<group>"; };
+		6D5796564059B130218A03DC /* MPVPlayerScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPVPlayerScreen.swift; sourceTree = "<group>"; };
+		6FC2FB0472423028725B14E5 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		8F270533EC68C7DA28D7E70E /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
+		9560F4183487CBC1A2DF4765 /* NativeMediaViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMediaViews.swift; sourceTree = "<group>"; };
+		A0BB60DE760BEE0777B5411B /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		AB461DCBAED75668D288FBAA /* CloudSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncManager.swift; sourceTree = "<group>"; };
+		B36D8458B3ADEE18250F2DBC /* OpenListiPadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenListiPadApp.swift; sourceTree = "<group>"; };
+		BAE14CDDA901A59B62CA5249 /* OpenListiPad.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = OpenListiPad.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C0AA1E215D0468B4C54F3ECA /* SyncSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSettingsView.swift; sourceTree = "<group>"; };
+		C2B0B1B5BD68A94609092BF3 /* Fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Fonts; path = OpenListiPad/Fonts; sourceTree = SOURCE_ROOT; };
+		CEFBEEE41C38C856CF555DC9 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
+		CF0C2C883D62F53A0AF959E5 /* OpenListClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenListClient.swift; sourceTree = "<group>"; };
+		D56B3679FAEDE63D89E81CA5 /* MediaLibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaLibraryStore.swift; sourceTree = "<group>"; };
+		FA0065ADC2ACCD98D9CC3A68 /* MetalLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalLayer.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		FA9E25E541153BD7320391E0 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3BD236627FDB52250EEA2BCC /* MPVKit in Frameworks */,
+				2B53D0AFEF250108A3853AD0 /* libresolv.tbd in Frameworks */,
+				C2A9D40605280B8947CF9563 /* libsqlite3.tbd in Frameworks */,
+				B738892C63D2548CFA74BB5A /* Security.framework in Frameworks */,
+				C11B18BACD1548BF511DAF55 /* WebKit.framework in Frameworks */,
+				7B2C0EE9764E6E81AA0AE66A /* AVFoundation.framework in Frameworks */,
+				73FCFC90F0C19A75784DCACA /* Metal.framework in Frameworks */,
+				0390110B25133C153153E0FB /* VideoToolbox.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1675A1E7D71121B3433CBA5B = {
+			isa = PBXGroup;
+			children = (
+				C2B0B1B5BD68A94609092BF3 /* Fonts */,
+				159C5CBAECBF4B1ED8587F0B /* SeedData */,
+				87278E9F4A9C8FD6B05711F1 /* OpenListiPad */,
+				81FB75732E2B6B7A3C0BD4B0 /* Frameworks */,
+				C42D014175200EE5058633B5 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		81FB75732E2B6B7A3C0BD4B0 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				8F270533EC68C7DA28D7E70E /* AVFoundation.framework */,
+				02EB6CD67B54F4FF577C2763 /* libresolv.tbd */,
+				CEFBEEE41C38C856CF555DC9 /* libsqlite3.tbd */,
+				A0BB60DE760BEE0777B5411B /* Metal.framework */,
+				6FC2FB0472423028725B14E5 /* Security.framework */,
+				00435C3665EF565EDA08A1B2 /* VideoToolbox.framework */,
+				5E4E3944B99CBD1003E0F8F8 /* WebKit.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		87278E9F4A9C8FD6B05711F1 /* OpenListiPad */ = {
+			isa = PBXGroup;
+			children = (
+				5970F330594E5D100E804A19 /* Assets.xcassets */,
+				AB461DCBAED75668D288FBAA /* CloudSyncManager.swift */,
+				D56B3679FAEDE63D89E81CA5 /* MediaLibraryStore.swift */,
+				FA0065ADC2ACCD98D9CC3A68 /* MetalLayer.swift */,
+				68E21E49829E28F9B520AC48 /* MPVMetalController.swift */,
+				6D5796564059B130218A03DC /* MPVPlayerScreen.swift */,
+				9560F4183487CBC1A2DF4765 /* NativeMediaViews.swift */,
+				CF0C2C883D62F53A0AF959E5 /* OpenListClient.swift */,
+				1BBF38BD64AE1305F199FFC4 /* OpenListiPad-Bridging-Header.h */,
+				B36D8458B3ADEE18250F2DBC /* OpenListiPadApp.swift */,
+				64F00C534144B3BDF4A638A4 /* OpenListServerManager.swift */,
+				346CC53AA50DDD4D0B5C4E82 /* OpenListWebView.swift */,
+				C0AA1E215D0468B4C54F3ECA /* SyncSettingsView.swift */,
+			);
+			path = OpenListiPad;
+			sourceTree = "<group>";
+		};
+		C42D014175200EE5058633B5 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BAE14CDDA901A59B62CA5249 /* OpenListiPad.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		0589F830955C9BE45B60CCF4 /* OpenListiPad */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3E99461B673DA3BF0CD7986D /* Build configuration list for PBXNativeTarget "OpenListiPad" */;
+			buildPhases = (
+				A2A5D930A0F064257010417D /* Sources */,
+				6FC6874C6168FA5FE76E14C2 /* Resources */,
+				FA9E25E541153BD7320391E0 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = OpenListiPad;
+			packageProductDependencies = (
+				8735B20F953A913785F01ED5 /* MPVKit */,
+			);
+			productName = OpenListiPad;
+			productReference = BAE14CDDA901A59B62CA5249 /* OpenListiPad.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C0271769EE8192F2032378DC /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					0589F830955C9BE45B60CCF4 = {
+						DevelopmentTeam = W6NQ3G4A96;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 12545C29126DC6A25E7DA2B4 /* Build configuration list for PBXProject "OpenListiPad" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 1675A1E7D71121B3433CBA5B;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				84DF645B2104F647BADE8248 /* XCRemoteSwiftPackageReference "MPVKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = C42D014175200EE5058633B5 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				0589F830955C9BE45B60CCF4 /* OpenListiPad */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		6FC6874C6168FA5FE76E14C2 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DF31FA465034E57FE6DC25E4 /* Assets.xcassets in Resources */,
+				F781DED5D3BB7FF347D09EE6 /* Fonts in Resources */,
+				6625B21D466DCD47C34D0031 /* SeedData in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A2A5D930A0F064257010417D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F11D5DFB322CA9E433BE30EC /* CloudSyncManager.swift in Sources */,
+				04EF9DE593355A6E6EAE3F3C /* MPVMetalController.swift in Sources */,
+				3AC81EC3881886FB4D8F78E1 /* MPVPlayerScreen.swift in Sources */,
+				5BAB4056392664C8CB1199EB /* MediaLibraryStore.swift in Sources */,
+				6161577327311849467117C3 /* MetalLayer.swift in Sources */,
+				B64CF2BF3D49426C1DD213E4 /* NativeMediaViews.swift in Sources */,
+				75744908063E4FCF98D648D5 /* OpenListClient.swift in Sources */,
+				E9B3191C77A64CE2DF0C36D2 /* OpenListServerManager.swift in Sources */,
+				C893CFE8696033AEB219F663 /* OpenListWebView.swift in Sources */,
+				601FEE379BD534ED991219AF /* OpenListiPadApp.swift in Sources */,
+				DD19082FDEC4A18B55EEE915 /* SyncSettingsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		6D6AF58AE20A3A1635467A86 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = W6NQ3G4A96;
+				ENABLE_BITCODE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList",
+				);
+				INFOPLIST_FILE = OpenListiPad/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lopenlist",
+					"-lsqlite3",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ihatetheworld.openlist.ipad;
+				PRODUCT_NAME = OpenList;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "OpenListiPad/OpenListiPad-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A3F19B31CC6EAD39FD049E57 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		B0F75BBB591C37DDA40EA63A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		F319395A424DF0E0B807FFE0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = W6NQ3G4A96;
+				ENABLE_BITCODE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList",
+				);
+				INFOPLIST_FILE = OpenListiPad/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lopenlist",
+					"-lsqlite3",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ihatetheworld.openlist.ipad;
+				PRODUCT_NAME = OpenList;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "OpenListiPad/OpenListiPad-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		12545C29126DC6A25E7DA2B4 /* Build configuration list for PBXProject "OpenListiPad" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A3F19B31CC6EAD39FD049E57 /* Debug */,
+				B0F75BBB591C37DDA40EA63A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3E99461B673DA3BF0CD7986D /* Build configuration list for PBXNativeTarget "OpenListiPad" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F319395A424DF0E0B807FFE0 /* Debug */,
+				6D6AF58AE20A3A1635467A86 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		84DF645B2104F647BADE8248 /* XCRemoteSwiftPackageReference "MPVKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mpvkit/MPVKit.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.0.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		8735B20F953A913785F01ED5 /* MPVKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 84DF645B2104F647BADE8248 /* XCRemoteSwiftPackageReference "MPVKit" */;
+			productName = MPVKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = C0271769EE8192F2032378DC /* Project object */;
+}
