@@ -23,6 +23,19 @@ enum OpenListConstants {
     static func isVideo(_ path: String) -> Bool {
         playableExtensions.contains((path as NSString).pathExtension.lowercased())
     }
+
+    static func makeLocalLoopbackSession(
+        requestTimeout: TimeInterval = 20,
+        resourceTimeout: TimeInterval = 120
+    ) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        return URLSession(configuration: config)
+    }
 }
 
 struct OpenListError: LocalizedError {
@@ -39,13 +52,12 @@ final class OpenListServerManager: ObservableObject {
     @Published var startupError: String?
 
     private let fm = FileManager.default
-    private let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 30
-        return URLSession(configuration: config)
-    }()
+    private let session: URLSession = OpenListConstants.makeLocalLoopbackSession(
+        requestTimeout: 5,
+        resourceTimeout: 15
+    )
     private var startTask: Task<Void, Error>?
+    private var hasStartedOnce = false
 
     var appSupportRoot: URL {
         let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -73,17 +85,42 @@ final class OpenListServerManager: ObservableObject {
         return nil
     }
 
-    func ensureRunning() async throws {
-        if await ping() {
-            isReady = true
-            startupError = nil
-            return
+    func ensureRunning(forceRestart: Bool = false) async throws {
+        if !forceRestart {
+            if await ping() {
+                isReady = true
+                startupError = nil
+                return
+            }
         }
         if let existing = startTask {
             try await existing.value
-            return
+            if !forceRestart {
+                return
+            }
+            if await ping() {
+                return
+            }
         }
         let task = Task { @MainActor in
+            if !forceRestart {
+                if await ping() {
+                    isReady = true
+                    startupError = nil
+                    return
+                }
+            }
+            if hasStartedOnce || OpenListIsRunning() != 0 {
+                statusMessage = "正在恢复本地媒体引擎…"
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        OpenListShutdown()
+                        continuation.resume()
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+
             statusMessage = "正在准备 OpenList 已有数据…"
             try prepareSeedDataIfNeeded()
             try rewriteConfigPathsForCurrentContainer()
@@ -101,6 +138,7 @@ final class OpenListServerManager: ObservableObject {
             guard startCode == 0 else {
                 throw OpenListError("内嵌 OpenList 服务启动失败（错误码 \(startCode)）。")
             }
+            hasStartedOnce = true
 
             for _ in 0..<80 {
                 if await ping() {
@@ -109,7 +147,7 @@ final class OpenListServerManager: ObservableObject {
                     statusMessage = "OpenList 已就绪"
                     return
                 }
-                try await Task.sleep(nanoseconds: 150_000_000)
+                try? await Task.sleep(nanoseconds: 150_000_000)
             }
             throw OpenListError("本地 OpenList 服务在 127.0.0.1:5244 启动超时。")
         }

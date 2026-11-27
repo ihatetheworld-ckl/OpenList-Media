@@ -62,8 +62,9 @@ struct AppBootstrapRootView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active && server.isReady {
                 Task {
+                    try? await server.ensureRunning()
                     await sync.syncIfSignedIn()
-                    await store.loadStorages()
+                    await store.loadStorages(silentIfCached: true)
                 }
             }
         }

@@ -114,6 +114,11 @@ final class CloudSyncManager: ObservableObject {
         return URLSession(configuration: cfg)
     }()
 
+    private let localSession: URLSession = OpenListConstants.makeLocalLoopbackSession(
+        requestTimeout: 15,
+        resourceTimeout: 30
+    )
+
     private var appSupportRoot: URL {
         let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         return base.appendingPathComponent("OpenList", isDirectory: true)
@@ -570,7 +575,7 @@ final class CloudSyncManager: ObservableObject {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await localSession.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw OpenListError("本机 OpenList 管理员登录失败。")
         }
@@ -585,7 +590,7 @@ final class CloudSyncManager: ObservableObject {
         var req = URLRequest(url: OpenListConstants.origin.appendingPathComponent("api/admin/storage/list"), timeoutInterval: 15)
         req.httpMethod = "GET"
         req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await localSession.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw OpenListError("读取本机存储列表失败。")
         }
@@ -665,7 +670,7 @@ final class CloudSyncManager: ObservableObject {
             var req = URLRequest(url: comps.url!, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-            _ = try await session.data(for: req)
+            _ = try await localSession.data(for: req)
         }
 
         // Create or update mounts
@@ -681,7 +686,7 @@ final class CloudSyncManager: ObservableObject {
                         var req = URLRequest(url: comps.url!, timeoutInterval: 15)
                         req.httpMethod = "POST"
                         req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-                        _ = try? await session.data(for: req)
+                        _ = try? await localSession.data(for: req)
                     }
                 }
             } else {
@@ -722,7 +727,7 @@ final class CloudSyncManager: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(adminToken, forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, _) = try await session.data(for: req)
+        let (data, _) = try await localSession.data(for: req)
         return data
     }
 
@@ -732,7 +737,7 @@ final class CloudSyncManager: ObservableObject {
         var req = URLRequest(url: comps.url!, timeoutInterval: 10)
         req.httpMethod = "GET"
         req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-        let (data, _) = try await session.data(for: req)
+        let (data, _) = try await localSession.data(for: req)
         struct Resp: Decodable {
             let code: Int
             let data: Item?
@@ -747,7 +752,7 @@ final class CloudSyncManager: ObservableObject {
         var req = URLRequest(url: comps.url!, timeoutInterval: 10)
         req.httpMethod = "GET"
         req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-        let (data, _) = try await session.data(for: req)
+        let (data, _) = try await localSession.data(for: req)
         guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               var item = root["data"] as? [String: Any] else { return }
         item["value"] = value

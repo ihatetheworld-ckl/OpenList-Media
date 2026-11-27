@@ -76,12 +76,10 @@ final class MediaLibraryStore: ObservableObject {
     private var directoryCache: [String: [MediaItem]] = [:]
     private var cachedAdminToken: String?
 
-    private let session: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 120
-        return URLSession(configuration: cfg)
-    }()
+    private let session: URLSession = OpenListConstants.makeLocalLoopbackSession(
+        requestTimeout: 20,
+        resourceTimeout: 120
+    )
 
     private init() {}
 
@@ -119,7 +117,6 @@ final class MediaLibraryStore: ObservableObject {
         if !forceRefresh, let cached = directoryCache[normalized] {
             return cached
         }
-        let token = try await adminToken()
         var all: [MediaItem] = []
         var page = 1
         let perPage = 200
@@ -137,21 +134,12 @@ final class MediaLibraryStore: ObservableObject {
         }
 
         while true {
-            let pageData: ListPage
-            do {
-                pageData = try await post(
+            let currentPage = page
+            let pageData: ListPage = try await withLocalRecovery { token in
+                try await post(
                     "fs/list",
-                    body: ["path": normalized, "page": page, "per_page": perPage, "refresh": forceRefresh && page == 1],
+                    body: ["path": normalized, "page": currentPage, "per_page": perPage, "refresh": forceRefresh && currentPage == 1],
                     token: token
-                )
-            } catch {
-                // Retry once with refreshed admin token in case OpenList restarted
-                cachedAdminToken = nil
-                let fresh = try await adminToken()
-                pageData = try await post(
-                    "fs/list",
-                    body: ["path": normalized, "page": page, "per_page": perPage, "refresh": forceRefresh && page == 1],
-                    token: fresh
                 )
             }
             for row in pageData.content ?? [] {
@@ -278,11 +266,27 @@ final class MediaLibraryStore: ObservableObject {
 
     // MARK: - Native Cloud Drive Storage Management
 
-    func loadStorages() async {
+    private func withLocalRecovery<T>(_ operation: (String) async throws -> T) async throws -> T {
+        try await OpenListServerManager.shared.ensureRunning()
+        do {
+            let token = try await adminToken()
+            return try await operation(token)
+        } catch {
+            cachedAdminToken = nil
+            if await OpenListServerManager.shared.ping() {
+                try await OpenListServerManager.shared.ensureRunning()
+            } else {
+                try await OpenListServerManager.shared.ensureRunning(forceRestart: true)
+            }
+            let freshToken = try await adminToken()
+            return try await operation(freshToken)
+        }
+    }
+
+    func loadStorages(silentIfCached: Bool = false) async {
         isLoadingStorages = true
         defer { isLoadingStorages = false }
         do {
-            let token = try await adminToken()
             struct StorageRow: Decodable {
                 let id: Int
                 let mount_path: String
@@ -297,7 +301,9 @@ final class MediaLibraryStore: ObservableObject {
                 let webdav_policy: String?
             }
             struct Page: Decodable { let content: [StorageRow]? }
-            let page: Page = try await get("admin/storage/list", token: token)
+            let page: Page = try await withLocalRecovery { token in
+                try await get("admin/storage/list", token: token)
+            }
             storages = (page.content ?? []).map {
                 ManagedStorage(
                     id: $0.id,
@@ -314,7 +320,9 @@ final class MediaLibraryStore: ObservableObject {
                 )
             }
         } catch {
-            alertMessage = "读取云盘片源失败：\(error.localizedDescription)"
+            if !silentIfCached || storages.isEmpty {
+                alertMessage = "读取云盘片源失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -338,8 +346,9 @@ final class MediaLibraryStore: ObservableObject {
             "webdav_policy": "native_proxy",
             "disabled": false,
         ]
-        let token = try await adminToken()
-        try await postVoid("admin/storage/create", body: body, token: token)
+        try await withLocalRecovery { token in
+            try await postVoid("admin/storage/create", body: body, token: token)
+        }
         directoryCache.removeAll()
         await loadStorages()
         await discoverLibraryRoot(forceRefresh: true)
@@ -367,8 +376,9 @@ final class MediaLibraryStore: ObservableObject {
             "webdav_policy": "native_proxy",
             "disabled": false,
         ]
-        let token = try await adminToken()
-        try await postVoid("admin/storage/create", body: body, token: token)
+        try await withLocalRecovery { token in
+            try await postVoid("admin/storage/create", body: body, token: token)
+        }
         directoryCache.removeAll()
         await loadStorages()
         await discoverLibraryRoot(forceRefresh: true)
@@ -395,8 +405,9 @@ final class MediaLibraryStore: ObservableObject {
             "web_proxy": storage.webProxy,
             "webdav_policy": storage.webdavPolicy,
         ]
-        let token = try await adminToken()
-        try await postVoid("admin/storage/update", body: body, token: token)
+        try await withLocalRecovery { token in
+            try await postVoid("admin/storage/update", body: body, token: token)
+        }
         directoryCache.removeAll()
         await loadStorages()
         await CloudSyncManager.shared.syncIfSignedIn()
@@ -404,9 +415,10 @@ final class MediaLibraryStore: ObservableObject {
 
     func toggleStorage(_ storage: ManagedStorage) async {
         do {
-            let token = try await adminToken()
             let action = storage.disabled ? "enable" : "disable"
-            try await postVoid("admin/storage/\(action)?id=\(storage.id)", body: [:], token: token)
+            try await withLocalRecovery { token in
+                try await postVoid("admin/storage/\(action)?id=\(storage.id)", body: [:], token: token)
+            }
             directoryCache.removeAll()
             await loadStorages()
             await discoverLibraryRoot(forceRefresh: true)
@@ -418,8 +430,9 @@ final class MediaLibraryStore: ObservableObject {
 
     func deleteStorage(_ storage: ManagedStorage) async {
         do {
-            let token = try await adminToken()
-            try await postVoid("admin/storage/delete?id=\(storage.id)", body: [:], token: token)
+            try await withLocalRecovery { token in
+                try await postVoid("admin/storage/delete?id=\(storage.id)", body: [:], token: token)
+            }
             directoryCache.removeAll()
             await loadStorages()
             await discoverLibraryRoot(forceRefresh: true)
