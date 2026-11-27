@@ -65,10 +65,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Folder
@@ -78,6 +82,8 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -149,6 +155,13 @@ enum class RootTab(val label: String, val icon: ImageVector) {
     SEARCH("搜索", Icons.Rounded.Search),
     ACCOUNT("我的", Icons.Rounded.AccountCircle)
 }
+
+data class LibraryFolderSection(
+    val folderPath: String,
+    val folderTitle: String,
+    val items: List<MediaEntry>,
+    val error: String? = null
+)
 
 class MainActivity : ComponentActivity() {
     private var pendingCustomUrl by mutableStateOf<Uri?>(null)
@@ -248,6 +261,9 @@ private fun OpenListNativeAppScreen(
     val filesStack = remember { mutableStateListOf("/") }
 
     var libraryItems by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
+    var librarySections by remember { mutableStateOf<List<LibraryFolderSection>>(emptyList()) }
+    var isUsingCustomLibraryFolders by remember { mutableStateOf(false) }
+    var selectedLibraryFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var libraryLoading by remember { mutableStateOf(false) }
     var libraryError by remember { mutableStateOf<String?>(null) }
 
@@ -264,6 +280,7 @@ private fun OpenListNativeAppScreen(
     var storagesLoading by remember { mutableStateOf(false) }
 
     var showSyncDialog by remember { mutableStateOf(false) }
+    var showLibraryManager by remember { mutableStateOf(false) }
     var showAddStorageDialog by remember { mutableStateOf(false) }
     var showAdvancedConsole by remember { mutableStateOf(false) }
 
@@ -277,11 +294,28 @@ private fun OpenListNativeAppScreen(
             libraryLoading = true
             libraryError = null
             runCatching {
-                if (path == null) {
-                    val (resolved, items) = repository.resolveLibraryStartPath(refresh = refresh)
-                    libraryStack.clear()
-                    libraryStack.add(resolved)
-                    items
+                if (path == null || libraryStack.isEmpty()) {
+                    val custom = syncManager.state.value.libraryFolders
+                    if (custom.isNotEmpty()) {
+                        isUsingCustomLibraryFolders = true
+                        val built = custom.map { folderPath ->
+                            val norm = MediaLibraryRepository.normalizePath(folderPath)
+                            val title = norm.substringAfterLast('/').ifEmpty { norm }
+                            runCatching { repository.listDirectory(norm, refresh = refresh) }
+                                .fold(
+                                    onSuccess = { LibraryFolderSection(norm, title, it, null) },
+                                    onFailure = { LibraryFolderSection(norm, title, emptyList(), it.message ?: "读取失败") }
+                                )
+                        }
+                        librarySections = built
+                        built.flatMap { it.items }
+                    } else {
+                        isUsingCustomLibraryFolders = false
+                        val (resolved, items) = repository.resolveLibraryStartPath(refresh = refresh)
+                        val title = if (resolved == "/") "默认片源根目录" else resolved.substringAfterLast('/').ifEmpty { resolved }
+                        librarySections = listOf(LibraryFolderSection(resolved, title, items, null))
+                        items
+                    }
                 } else {
                     repository.listDirectory(path, refresh = refresh)
                 }
@@ -379,6 +413,16 @@ private fun OpenListNativeAppScreen(
             }
     }
 
+    // Automatically refresh Library overview when custom library folders change locally or via cloud sync
+    LaunchedEffect(isReady, syncState.libraryFolders) {
+        if (selectedLibraryFilter != null && !syncState.libraryFolders.contains(selectedLibraryFilter)) {
+            selectedLibraryFilter = null
+        }
+        if (isReady && libraryStack.isEmpty()) {
+            loadLibraryPath(null, refresh = false)
+        }
+    }
+
     // Custom openlist-local:// playback intent handling
     LaunchedEffect(pendingCustomUrl, isReady) {
         val uri = pendingCustomUrl ?: return@LaunchedEffect
@@ -393,15 +437,15 @@ private fun OpenListNativeAppScreen(
 
     // System back button respects per-tab stack before exiting
     val canPopCurrentStack = when (activeTab) {
-        RootTab.LIBRARY -> libraryStack.size > 1
+        RootTab.LIBRARY -> libraryStack.isNotEmpty()
         RootTab.FILES -> filesStack.size > 1
         else -> false
     }
     BackHandler(enabled = canPopCurrentStack) {
         when (activeTab) {
-            RootTab.LIBRARY -> if (libraryStack.size > 1) {
+            RootTab.LIBRARY -> if (libraryStack.isNotEmpty()) {
                 libraryStack.removeAt(libraryStack.lastIndex)
-                loadLibraryPath(libraryStack.last())
+                loadLibraryPath(libraryStack.lastOrNull())
             }
             RootTab.FILES -> if (filesStack.size > 1) {
                 filesStack.removeAt(filesStack.lastIndex)
@@ -442,23 +486,30 @@ private fun OpenListNativeAppScreen(
                 else -> {
                     when (activeTab) {
                         RootTab.LIBRARY -> LibraryTabView(
-                            currentPath = libraryStack.lastOrNull() ?: "/",
-                            canGoBack = libraryStack.size > 1,
+                            currentPath = libraryStack.lastOrNull(),
+                            canGoBack = libraryStack.isNotEmpty(),
                             onBack = {
-                                if (libraryStack.size > 1) {
+                                if (libraryStack.isNotEmpty()) {
                                     libraryStack.removeAt(libraryStack.lastIndex)
-                                    loadLibraryPath(libraryStack.last())
+                                    loadLibraryPath(libraryStack.lastOrNull())
                                 }
                             },
                             onRefresh = { loadLibraryPath(libraryStack.lastOrNull(), refresh = true) },
-                            items = libraryItems,
+                            sections = librarySections,
+                            isUsingCustomFolders = isUsingCustomLibraryFolders,
+                            selectedFilter = selectedLibraryFilter,
+                            onSelectFilter = { selectedLibraryFilter = it },
+                            drillItems = libraryItems,
                             isLoading = libraryLoading,
                             errorMessage = libraryError,
                             playbackProgress = syncState.playbackProgress,
+                            favoritedFolders = syncState.libraryFolders,
                             gridState = libraryGridState,
                             onItemClick = { handleEntryTap(it, RootTab.LIBRARY) },
                             onResumeVideo = { playVideoPath(it) },
-                            onGoToAccount = { activeTab = RootTab.ACCOUNT }
+                            onGoToAccount = { activeTab = RootTab.ACCOUNT },
+                            onOpenLibraryManager = { showLibraryManager = true },
+                            onToggleFavorite = { folderPath -> syncManager.toggleLibraryFolder(folderPath) }
                         )
 
                         RootTab.FILES -> FilesTabView(
@@ -474,6 +525,8 @@ private fun OpenListNativeAppScreen(
                             items = filesItems,
                             isLoading = filesLoading,
                             errorMessage = filesError,
+                            favoritedFolders = syncState.libraryFolders,
+                            onToggleFavorite = { folderPath -> syncManager.toggleLibraryFolder(folderPath) },
                             listState = filesListState,
                             onItemClick = { handleEntryTap(it, RootTab.FILES) }
                         )
@@ -486,7 +539,7 @@ private fun OpenListNativeAppScreen(
                                     scope.launch {
                                         searchLoading = true
                                         searchExecuted = true
-                                        searchResults = repository.search(searchQuery)
+                                        searchResults = repository.search(searchQuery, syncState.libraryFolders)
                                         searchLoading = false
                                     }
                                 }
@@ -494,6 +547,8 @@ private fun OpenListNativeAppScreen(
                             results = searchResults,
                             isLoading = searchLoading,
                             hasExecuted = searchExecuted,
+                            favoritedFolders = syncState.libraryFolders,
+                            onToggleFavorite = { folderPath -> syncManager.toggleLibraryFolder(folderPath) },
                             listState = searchListState,
                             onItemClick = { handleEntryTap(it, RootTab.SEARCH) }
                         )
@@ -517,6 +572,8 @@ private fun OpenListNativeAppScreen(
                                 }
                             },
                             onOpenSyncDialog = { showSyncDialog = true },
+                            onOpenLibraryManager = { showLibraryManager = true },
+                            onRemoveLibraryFolder = { folderPath -> syncManager.removeLibraryFolder(folderPath) },
                             onOpenAddStorage = { showAddStorageDialog = true },
                             onToggleStorage = { item ->
                                 scope.launch {
@@ -623,6 +680,19 @@ private fun OpenListNativeAppScreen(
     if (showAdvancedConsole) {
         AdvancedConsoleDialog(onDismiss = { showAdvancedConsole = false })
     }
+
+    if (showLibraryManager) {
+        LibraryManagementDialog(
+            repository = repository,
+            selectedFolders = syncState.libraryFolders,
+            onToggleFolder = { path -> syncManager.toggleLibraryFolder(path) },
+            onRemoveFolder = { path -> syncManager.removeLibraryFolder(path) },
+            onDismiss = {
+                showLibraryManager = false
+                if (libraryStack.isEmpty()) loadLibraryPath(null, refresh = false)
+            }
+        )
+    }
 }
 
 @Composable
@@ -725,24 +795,35 @@ private fun BackendStartupView(
 
 @Composable
 private fun LibraryTabView(
-    currentPath: String,
+    currentPath: String?,
     canGoBack: Boolean,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
-    items: List<MediaEntry>,
+    sections: List<LibraryFolderSection>,
+    isUsingCustomFolders: Boolean,
+    selectedFilter: String?,
+    onSelectFilter: (String?) -> Unit,
+    drillItems: List<MediaEntry>,
     isLoading: Boolean,
     errorMessage: String?,
     playbackProgress: Map<String, PlaybackProgressEntry>,
+    favoritedFolders: List<String>,
     gridState: LazyGridState,
     onItemClick: (MediaEntry) -> Unit,
     onResumeVideo: (String) -> Unit,
-    onGoToAccount: () -> Unit
+    onGoToAccount: () -> Unit,
+    onOpenLibraryManager: () -> Unit,
+    onToggleFavorite: (String) -> Unit
 ) {
     val resumeEntries = remember(playbackProgress) {
         playbackProgress.entries
             .filter { it.value.duration > 30.0 && it.value.position > 5.0 }
             .sortedByDescending { it.value.updatedAt }
             .take(10)
+    }
+    val visibleSections = remember(sections, selectedFilter) {
+        if (selectedFilter == null) sections
+        else sections.filter { it.folderPath == selectedFilter }.ifEmpty { sections }
     }
 
     LazyVerticalGrid(
@@ -770,17 +851,38 @@ private fun LibraryTabView(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "媒体库",
+                        text = if (canGoBack && currentPath != null) currentPath.substringAfterLast('/').ifEmpty { "媒体库" } else "媒体库",
                         style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = currentPath,
+                        text = currentPath ?: if (isUsingCustomFolders) "已收藏 ${sections.size} 个文件夹" else "自动片源视图",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+                if (canGoBack && currentPath != null && currentPath != "/") {
+                    val isFav = favoritedFolders.contains(currentPath)
+                    FilledTonalIconButton(
+                        onClick = { onToggleFavorite(currentPath) },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            contentDescription = if (isFav) "移出媒体库" else "加入媒体库",
+                            tint = if (isFav) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                } else {
+                    FilledTonalIconButton(onClick = onOpenLibraryManager, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Rounded.Bookmarks, contentDescription = "媒体库管理")
+                    }
+                    Spacer(Modifier.width(8.dp))
                 }
                 FilledTonalIconButton(onClick = onRefresh, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
@@ -788,7 +890,7 @@ private fun LibraryTabView(
             }
         }
 
-        if (resumeEntries.isNotEmpty()) {
+        if (!canGoBack && resumeEntries.isNotEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
@@ -849,46 +951,133 @@ private fun LibraryTabView(
             }
         }
 
-        if (isLoading && items.isEmpty()) {
+        if (!canGoBack && sections.size > 1) {
             item(span = { GridItemSpan(maxLineSpan) }) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 48.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = selectedFilter == null,
+                            onClick = { onSelectFilter(null) },
+                            label = { Text("全部 (${sections.size})") }
+                        )
+                    }
+                    items(sections, key = { it.folderPath }) { sec ->
+                        FilterChip(
+                            selected = selectedFilter == sec.folderPath,
+                            onClick = { onSelectFilter(sec.folderPath) },
+                            label = { Text(sec.folderTitle) }
+                        )
+                    }
                 }
             }
-        } else if (errorMessage != null && items.isEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                EmptyStateCard(
-                    title = "加载失败",
-                    subtitle = errorMessage,
-                    actionLabel = "重试",
-                    onAction = onRefresh
-                )
-            }
-        } else if (items.isEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                EmptyStateCard(
-                    title = "当前目录暂无片源",
-                    subtitle = "请在「我的」中添加或同步云端存储源",
-                    actionLabel = "前往配置",
-                    onAction = onGoToAccount
-                )
+        }
+
+        if (canGoBack) {
+            if (isLoading && drillItems.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                }
+            } else if (errorMessage != null && drillItems.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyStateCard("加载失败", errorMessage, "重试", onRefresh)
+                }
+            } else if (drillItems.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyStateCard("当前目录暂无片源", "返回上一级或刷新试试", "返回", onBack)
+                }
+            } else {
+                items(drillItems, key = { it.path }) { entry ->
+                    MediaPosterCard(entry = entry, onClick = { onItemClick(entry) })
+                }
             }
         } else {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Text(
-                    text = "全部影视资源 (${items.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            }
-            items(items, key = { it.path }) { entry ->
-                MediaPosterCard(entry = entry, onClick = { onItemClick(entry) })
+            if (isLoading && sections.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+            } else if (errorMessage != null && sections.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyStateCard(
+                        title = "加载失败",
+                        subtitle = errorMessage,
+                        actionLabel = "重试",
+                        onAction = onRefresh
+                    )
+                }
+            } else if (sections.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyStateCard(
+                        title = "媒体库暂无片源",
+                        subtitle = "请点击右上角「媒体库管理」挑选要收藏展示的文件夹，或在「我的」中添加云盘片源",
+                        actionLabel = "前往配置",
+                        onAction = onGoToAccount
+                    )
+                }
+            } else {
+                visibleSections.forEach { section ->
+                    item(key = "header:${section.folderPath}", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${section.folderTitle} (${section.items.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = section.folderPath,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!isUsingCustomFolders) {
+                                FilledTonalButton(
+                                    onClick = onOpenLibraryManager,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("选择文件夹", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+
+                    if (section.error != null) {
+                        item(key = "err:${section.folderPath}", span = { GridItemSpan(maxLineSpan) }) {
+                            Text(
+                                text = "读取失败：${section.error}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    } else if (section.items.isEmpty()) {
+                        item(key = "empty:${section.folderPath}", span = { GridItemSpan(maxLineSpan) }) {
+                            Text(
+                                text = "该收藏文件夹暂无内容",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        items(section.items, key = { "${section.folderPath}::${it.path}" }) { entry ->
+                            MediaPosterCard(entry = entry, onClick = { onItemClick(entry) })
+                        }
+                    }
+                }
             }
         }
     }
@@ -1003,6 +1192,8 @@ private fun FilesTabView(
     items: List<MediaEntry>,
     isLoading: Boolean,
     errorMessage: String?,
+    favoritedFolders: List<String>,
+    onToggleFavorite: (String) -> Unit,
     listState: LazyListState,
     onItemClick: (MediaEntry) -> Unit
 ) {
@@ -1041,6 +1232,20 @@ private fun FilesTabView(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (currentPath != "/") {
+                    val isFav = favoritedFolders.contains(currentPath)
+                    FilledTonalIconButton(
+                        onClick = { onToggleFavorite(currentPath) },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            contentDescription = if (isFav) "移出媒体库" else "加入媒体库",
+                            tint = if (isFav) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                }
                 FilledTonalIconButton(onClick = onRefresh, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
                 }
@@ -1059,14 +1264,24 @@ private fun FilesTabView(
             }
         } else {
             items(items, key = { it.path }) { entry ->
-                FileRowCard(entry = entry, onClick = { onItemClick(entry) })
+                FileRowCard(
+                    entry = entry,
+                    isFavorited = entry.isDir && favoritedFolders.contains(entry.path),
+                    onToggleFavorite = if (entry.isDir) ({ onToggleFavorite(entry.path) }) else null,
+                    onClick = { onItemClick(entry) }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun FileRowCard(entry: MediaEntry, onClick: () -> Unit) {
+private fun FileRowCard(
+    entry: MediaEntry,
+    isFavorited: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
+    onClick: () -> Unit
+) {
     ElevatedCard(
         onClick = onClick,
         shape = RoundedCornerShape(16.dp),
@@ -1100,6 +1315,7 @@ private fun FileRowCard(entry: MediaEntry, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis
                 )
                 val meta = buildList {
+                    if (entry.isDir && isFavorited) add("已在媒体库")
                     if (entry.badges.isNotEmpty()) add(entry.badges.joinToString(" · "))
                     if (!entry.isDir && entry.size > 0) add(MediaLibraryRepository.formatSize(entry.size))
                 }.joinToString(" · ")
@@ -1107,11 +1323,20 @@ private fun FileRowCard(entry: MediaEntry, onClick: () -> Unit) {
                     Text(
                         text = meta,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (isFavorited) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
-            if (entry.isDir) {
+            if (entry.isDir && onToggleFavorite != null) {
+                IconButton(onClick = onToggleFavorite) {
+                    Icon(
+                        imageVector = if (isFavorited) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = if (isFavorited) "移出媒体库" else "加入媒体库",
+                        tint = if (isFavorited) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (entry.isDir) {
                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             } else if (entry.isVideo) {
                 Icon(Icons.Rounded.PlayArrow, contentDescription = "播放", tint = MaterialTheme.colorScheme.primary)
@@ -1128,6 +1353,8 @@ private fun SearchTabView(
     results: List<MediaEntry>,
     isLoading: Boolean,
     hasExecuted: Boolean,
+    favoritedFolders: List<String>,
+    onToggleFavorite: (String) -> Unit,
     listState: LazyListState,
     onItemClick: (MediaEntry) -> Unit
 ) {
@@ -1194,7 +1421,12 @@ private fun SearchTabView(
             }
         } else {
             items(results, key = { it.path }) { entry ->
-                FileRowCard(entry = entry, onClick = { onItemClick(entry) })
+                FileRowCard(
+                    entry = entry,
+                    isFavorited = entry.isDir && favoritedFolders.contains(entry.path),
+                    onToggleFavorite = if (entry.isDir) ({ onToggleFavorite(entry.path) }) else null,
+                    onClick = { onItemClick(entry) }
+                )
             }
         }
     }
@@ -1208,6 +1440,8 @@ private fun AccountTabView(
     listState: LazyListState,
     onSyncNow: () -> Unit,
     onOpenSyncDialog: () -> Unit,
+    onOpenLibraryManager: () -> Unit,
+    onRemoveLibraryFolder: (String) -> Unit,
     onOpenAddStorage: () -> Unit,
     onToggleStorage: (MediaStorageItem) -> Unit,
     onDeleteStorage: (MediaStorageItem) -> Unit,
@@ -1323,6 +1557,72 @@ private fun AccountTabView(
                                 text = "${dev.deviceName} (${dev.platform})$tag · ${timeFmt.format(Date(dev.lastSeenAt * 1000L))}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Media Library Management Section
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Rounded.Bookmarks, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "媒体库管理 (${syncState.libraryFolders.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledTonalButton(onClick = onOpenLibraryManager) {
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("管理文件夹")
+                }
+            }
+        }
+
+        if (syncState.libraryFolders.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "当前使用默认媒体库视图",
+                    subtitle = "点击右上角「管理文件夹」勾选任意云盘目录加入媒体库，支持自动云同步至 Mac 与 iPad",
+                    actionLabel = "选择文件夹",
+                    onAction = onOpenLibraryManager
+                )
+            }
+        } else {
+            items(syncState.libraryFolders, key = { "lib::$it" }) { folderPath ->
+                ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFFFC107))
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = folderPath.substringAfterLast('/').ifEmpty { folderPath },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = folderPath,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = { onRemoveLibraryFolder(folderPath) }) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "移出媒体库",
+                                tint = MaterialTheme.colorScheme.error
                             )
                         }
                     }
@@ -1618,6 +1918,212 @@ private fun AdvancedConsoleDialog(onDismiss: () -> Unit) {
                         }
                     }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryManagementDialog(
+    repository: MediaLibraryRepository,
+    selectedFolders: List<String>,
+    onToggleFolder: (String) -> Unit,
+    onRemoveFolder: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val pathStack = remember { mutableStateListOf("/") }
+    var entries by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var errText by remember { mutableStateOf<String?>(null) }
+
+    val currentPath = pathStack.lastOrNull() ?: "/"
+
+    LaunchedEffect(currentPath) {
+        loading = true
+        errText = null
+        runCatching { repository.listDirectory(currentPath, refresh = false) }
+            .onSuccess { entries = it.filter { e -> e.isDir } }
+            .onFailure { errText = it.message ?: "读取目录失败" }
+        loading = false
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "媒体库管理",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(onClick = onDismiss) {
+                        Text("完成")
+                    }
+                }
+                HorizontalDivider()
+
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    item {
+                        Text(
+                            text = "已加入媒体库的文件夹 (${selectedFolders.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (selectedFolders.isEmpty()) {
+                        item {
+                            Text(
+                                text = "未选择自定义文件夹，当前媒体库自动展示默认片源目录。下方可浏览并勾选任意文件夹。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        items(selectedFolders, key = { "sel::$it" }) { folderPath ->
+                            OutlinedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFFFC107))
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = folderPath.substringAfterLast('/').ifEmpty { folderPath },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = folderPath,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(onClick = { onRemoveFolder(folderPath) }) {
+                                        Text("移除", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "浏览并选择文件夹",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = currentPath,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (pathStack.size > 1) {
+                        item {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = { pathStack.removeAt(pathStack.lastIndex) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("上一级")
+                                }
+                                val addedCurrent = selectedFolders.contains(currentPath)
+                                FilledTonalButton(
+                                    onClick = { onToggleFolder(currentPath) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (addedCurrent) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (addedCurrent) "移出当前目录" else "加入当前目录")
+                                }
+                            }
+                        }
+                    }
+
+                    if (loading && entries.isEmpty()) {
+                        item {
+                            Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(modifier = Modifier.size(26.dp))
+                            }
+                        }
+                    } else if (errText != null && entries.isEmpty()) {
+                        item {
+                            Text(text = errText ?: "读取失败", color = MaterialTheme.colorScheme.error)
+                        }
+                    } else if (entries.isEmpty()) {
+                        item {
+                            Text(
+                                text = "当前目录下没有子文件夹",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        items(entries, key = { "pick::${it.path}" }) { folder ->
+                            val isAdded = selectedFolders.contains(folder.path)
+                            ElevatedCard(
+                                onClick = { pathStack.add(folder.path) },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = folder.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    IconButton(onClick = { onToggleFolder(folder.path) }) {
+                                        Icon(
+                                            imageVector = if (isAdded) Icons.Rounded.CheckCircle else Icons.Rounded.AddCircleOutline,
+                                            contentDescription = if (isAdded) "移出媒体库" else "加入媒体库",
+                                            tint = if (isAdded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

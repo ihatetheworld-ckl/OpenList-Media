@@ -58,12 +58,22 @@ struct MacManagedStorage: Identifiable, Hashable {
     let webdavPolicy: String
 }
 
+struct MacLibraryFolderSection: Identifiable, Hashable {
+    var id: String { folderPath }
+    let folderPath: String
+    let folderTitle: String
+    let items: [MacMediaItem]
+    let error: String?
+}
+
 @MainActor
 final class MacMediaLibraryStore: ObservableObject {
     static let shared = MacMediaLibraryStore()
 
     @Published var libraryRootPath: String = "/"
     @Published var libraryItems: [MacMediaItem] = []
+    @Published var librarySections: [MacLibraryFolderSection] = []
+    @Published var isUsingCustomLibraryFolders = false
     @Published var isLoadingLibrary = false
     @Published var libraryError: String?
 
@@ -84,12 +94,45 @@ final class MacMediaLibraryStore: ObservableObject {
 
     private init() {}
 
+    func sortItems(_ items: [MacMediaItem]) -> [MacMediaItem] {
+        items.sorted { a, b in
+            if a.isDir != b.isDir { return a.isDir && !b.isDir }
+            if a.isVideo != b.isVideo { return a.isVideo && !b.isVideo }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
     func discoverLibraryRoot(forceRefresh: Bool = false) async {
         isLoadingLibrary = true
         libraryError = nil
         defer { isLoadingLibrary = false }
         do {
             try await MacBackendController.shared.ensureBackend()
+            let customFolders = MacCloudSyncManager.shared.libraryFolders
+            if !customFolders.isEmpty {
+                isUsingCustomLibraryFolders = true
+                var sections: [MacLibraryFolderSection] = []
+                var flat: [MacMediaItem] = []
+                for folderPath in customFolders {
+                    let norm = MacCloudSyncManager.normalizeLibraryPath(folderPath)
+                    let last = (norm as NSString).lastPathComponent
+                    let folderTitle = last.isEmpty ? norm : last
+                    do {
+                        let entries = try await listDirectory(path: norm, forceRefresh: forceRefresh)
+                        let sorted = sortItems(entries)
+                        sections.append(MacLibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: sorted, error: nil))
+                        flat.append(contentsOf: sorted)
+                    } catch {
+                        sections.append(MacLibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: [], error: error.localizedDescription))
+                    }
+                }
+                librarySections = sections
+                libraryRootPath = customFolders.first ?? "/"
+                libraryItems = flat
+                return
+            }
+
+            isUsingCustomLibraryFolders = false
             let rootEntries = try await listDirectory(path: "/", forceRefresh: forceRefresh)
             var chosen = "/"
             if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir }) {
@@ -103,11 +146,11 @@ final class MacMediaLibraryStore: ObservableObject {
             }
             libraryRootPath = chosen
             let items = try await listDirectory(path: chosen, forceRefresh: forceRefresh)
-            libraryItems = items.sorted { a, b in
-                if a.isDir != b.isDir { return a.isDir && !b.isDir }
-                if a.isVideo != b.isVideo { return a.isVideo && !b.isVideo }
-                return a.name.localizedStandardCompare(b.name) == .orderedAscending
-            }
+            let sorted = sortItems(items)
+            libraryItems = sorted
+            let last = (chosen as NSString).lastPathComponent
+            let title = chosen == "/" ? "默认片源根目录" : (last.isEmpty ? chosen : last)
+            librarySections = [MacLibraryFolderSection(folderPath: chosen, folderTitle: title, items: sorted, error: nil)]
         } catch {
             libraryError = error.localizedDescription
         }
@@ -159,8 +202,13 @@ final class MacMediaLibraryStore: ObservableObject {
         guard !trimmed.isEmpty else { return [] }
         var results: [MacMediaItem] = []
         var seen: Set<String> = []
-        var queue: [(String, Int)] = [(libraryRootPath, 0)]
-        if libraryRootPath != "/" { queue.append(("/", 0)) }
+        var queue: [(String, Int)] = MacCloudSyncManager.shared.libraryFolders.map { ($0, 0) }
+        if !queue.contains(where: { $0.0 == libraryRootPath }) {
+            queue.append((libraryRootPath, 0))
+        }
+        if libraryRootPath != "/" && !queue.contains(where: { $0.0 == "/" }) {
+            queue.append(("/", 0))
+        }
         var visited = 0
 
         while !queue.isEmpty && visited < 80 && results.count < 80 {
@@ -597,7 +645,16 @@ struct MacLibraryTabView: View {
     @ObservedObject var store: MacMediaLibraryStore
     @ObservedObject var sync: MacCloudSyncManager
 
+    @State private var showLibraryManager = false
+    @State private var selectedSectionFilter: String? = nil
+
     private let columns = [GridItem(.adaptive(minimum: 210, maximum: 280), spacing: 18)]
+
+    private var visibleSections: [MacLibraryFolderSection] {
+        guard let filter = selectedSectionFilter else { return store.librarySections }
+        let matched = store.librarySections.filter { $0.folderPath == filter }
+        return matched.isEmpty ? store.librarySections : matched
+    }
 
     var body: some View {
         ScrollView {
@@ -625,48 +682,115 @@ struct MacLibraryTabView: View {
                     }
                 }
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("全部影视资源")
-                            .font(.title3.bold())
-                        Text(store.libraryRootPath == "/" ? "根目录" : store.libraryRootPath)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if store.isLoadingLibrary { ProgressView().controlSize(.small) }
-                }
-                .padding(.horizontal, 24)
-
-                LazyVGrid(columns: columns, spacing: 18) {
-                    ForEach(store.libraryItems) { item in
-                        if item.isDir {
-                            NavigationLink(value: MacFolderDestination(title: item.displayTitle, path: item.path)) {
-                                MacMediaCard(item: item)
+                if store.librarySections.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            filterButton("全部 (\(store.librarySections.count))", active: selectedSectionFilter == nil) {
+                                selectedSectionFilter = nil
                             }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("在 IINA 中播放主影片") {
-                                    store.playDirectoryPrimaryVideo(at: item.path)
+                            ForEach(store.librarySections) { section in
+                                filterButton(section.folderTitle, active: selectedSectionFilter == section.folderPath) {
+                                    selectedSectionFilter = section.folderPath
                                 }
                             }
-                        } else {
-                            Button {
-                                if item.isVideo { store.playVideo(at: item.path) }
-                            } label: {
-                                MacMediaCard(item: item)
+                        }
+                        .padding(.horizontal, 24)
+                    }
+                }
+
+                if let err = store.libraryError, store.librarySections.isEmpty && store.libraryItems.isEmpty {
+                    VStack(spacing: 10) {
+                        Text("加载媒体库失败：\(err)").foregroundStyle(.secondary)
+                        Button("重新加载") {
+                            Task { await store.discoverLibraryRoot(forceRefresh: true) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 40)
+                } else {
+                    ForEach(visibleSections) { section in
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(section.folderTitle)
+                                            .font(.title3.bold())
+                                        Text("(\(section.items.count))")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(section.folderPath == "/" ? "默认根目录" : section.folderPath)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if store.isLoadingLibrary {
+                                    ProgressView().controlSize(.small)
+                                } else if !store.isUsingCustomLibraryFolders {
+                                    Button {
+                                        showLibraryManager = true
+                                    } label: {
+                                        Label("选择文件夹", systemImage: "folder.badge.plus")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 24)
+
+                            if let secErr = section.error {
+                                Text("读取失败：\(secErr)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 24)
+                            } else if section.items.isEmpty {
+                                Text("该收藏文件夹暂无内容")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 24)
+                            } else {
+                                LazyVGrid(columns: columns, spacing: 18) {
+                                    ForEach(section.items) { item in
+                                        if item.isDir {
+                                            NavigationLink(value: MacFolderDestination(title: item.displayTitle, path: item.path)) {
+                                                MacMediaCard(item: item)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .contextMenu {
+                                                Button("在 IINA 中播放主影片") {
+                                                    store.playDirectoryPrimaryVideo(at: item.path)
+                                                }
+                                                Button(sync.isInLibrary(item.path) ? "移出媒体库" : "加入媒体库") {
+                                                    sync.toggleLibraryFolder(item.path)
+                                                }
+                                            }
+                                        } else {
+                                            Button {
+                                                if item.isVideo { store.playVideo(at: item.path) }
+                                            } label: {
+                                                MacMediaCard(item: item)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 24)
+                            }
                         }
                     }
                 }
-                .padding(.horizontal, 24)
             }
             .padding(.vertical, 20)
         }
         .navigationTitle("媒体库")
         .toolbar {
-            ToolbarItem(placement: .automatic) {
+            ToolbarItemGroup(placement: .automatic) {
+                Button {
+                    showLibraryManager = true
+                } label: {
+                    Label("媒体库管理", systemImage: "folder.badge.gearshape")
+                }
                 Button {
                     Task {
                         await sync.syncIfSignedIn()
@@ -677,6 +801,27 @@ struct MacLibraryTabView: View {
                 }
             }
         }
+        .sheet(isPresented: $showLibraryManager) {
+            MacLibraryManagementSheet(store: store, sync: sync)
+        }
+        .onChange(of: sync.libraryFolders) { _, newValue in
+            if let filter = selectedSectionFilter, !newValue.contains(filter) {
+                selectedSectionFilter = nil
+            }
+            Task { await store.discoverLibraryRoot(forceRefresh: false) }
+        }
+    }
+
+    private func filterButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(active ? Color.accentColor : Color.secondary.opacity(0.16), in: Capsule())
+                .foregroundStyle(active ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -786,6 +931,7 @@ struct MacDirectoryBrowserView: View {
     let title: String
     let path: String
     @ObservedObject var store: MacMediaLibraryStore
+    @ObservedObject private var sync = MacCloudSyncManager.shared
 
     @State private var items: [MacMediaItem] = []
     @State private var isLoading = false
@@ -799,7 +945,16 @@ struct MacDirectoryBrowserView: View {
                 ForEach(items) { item in
                     if item.isDir {
                         NavigationLink(value: MacFolderDestination(title: item.displayTitle, path: item.path)) {
-                            MacDirRow(item: item)
+                            MacDirRow(
+                                item: item,
+                                isFavorited: sync.isInLibrary(item.path),
+                                onToggleFavorite: { sync.toggleLibraryFolder(item.path) }
+                            )
+                        }
+                        .contextMenu {
+                            Button(sync.isInLibrary(item.path) ? "移出媒体库" : "加入媒体库") {
+                                sync.toggleLibraryFolder(item.path)
+                            }
                         }
                     } else {
                         Button {
@@ -814,7 +969,17 @@ struct MacDirectoryBrowserView: View {
         }
         .navigationTitle(title)
         .toolbar {
-            ToolbarItem(placement: .automatic) {
+            ToolbarItemGroup(placement: .automatic) {
+                if MacCloudSyncManager.normalizeLibraryPath(path) != "/" {
+                    Button {
+                        sync.toggleLibraryFolder(path)
+                    } label: {
+                        Label(
+                            sync.isInLibrary(path) ? "已加入媒体库" : "加入媒体库",
+                            systemImage: sync.isInLibrary(path) ? "star.fill" : "star"
+                        )
+                    }
+                }
                 Button {
                     Task { await load(force: true) }
                 } label: {
@@ -846,6 +1011,8 @@ struct MacDirectoryBrowserView: View {
 
 private struct MacDirRow: View {
     let item: MacMediaItem
+    var isFavorited: Bool = false
+    var onToggleFavorite: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -855,12 +1022,21 @@ private struct MacDirRow: View {
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name).lineLimit(1)
-                if !item.isDir {
+                if item.isDir && isFavorited {
+                    Text("已在媒体库").font(.caption).foregroundStyle(Color.accentColor)
+                } else if !item.isDir {
                     Text(item.formattedSize).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()
-            if item.isVideo {
+            if let onToggleFavorite, item.isDir {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorited ? "star.fill" : "star")
+                        .foregroundStyle(isFavorited ? Color.yellow : Color.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(isFavorited ? "移出媒体库" : "加入媒体库")
+            } else if item.isVideo {
                 Text("IINA 原画播放")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Color.accentColor)
@@ -933,6 +1109,7 @@ struct MacAccountTabView: View {
     @ObservedObject var sync: MacCloudSyncManager
 
     @State private var showAuthSheet = false
+    @State private var showLibraryManager = false
     @State private var showAddStorage = false
     @State private var editingStorage: MacManagedStorage?
     @State private var showAdvancedConsole = false
@@ -971,6 +1148,32 @@ struct MacAccountTabView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
+                }
+            }
+
+            Section("媒体库管理 (\(sync.libraryFolders.count))") {
+                if sync.libraryFolders.isEmpty {
+                    Text("当前未自定义，媒体库将自动展示默认片源目录。点击下方可选择任意文件夹加入媒体库。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(sync.libraryFolders, id: \.self) { folderPath in
+                        HStack {
+                            Image(systemName: "star.fill").foregroundStyle(.yellow)
+                            VStack(alignment: .leading, spacing: 2) {
+                                let name = (folderPath as NSString).lastPathComponent
+                                Text(name.isEmpty ? folderPath : name).font(.headline)
+                                Text(folderPath).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("移除", role: .destructive) {
+                                sync.removeLibraryFolder(folderPath)
+                            }
+                        }
+                    }
+                }
+                Button("管理媒体库文件夹") {
+                    showLibraryManager = true
                 }
             }
 
@@ -1041,6 +1244,9 @@ struct MacAccountTabView: View {
                     await store.discoverLibraryRoot(forceRefresh: true)
                 }
             }
+        }
+        .sheet(isPresented: $showLibraryManager) {
+            MacLibraryManagementSheet(store: store, sync: sync)
         }
         .sheet(isPresented: $showAddStorage) {
             MacAddStorageSheet(store: store)
@@ -1261,5 +1467,138 @@ private struct MacAdvancedConsoleSheet: View {
             MacWebConsoleRepresentable()
         }
         .frame(minWidth: 920, minHeight: 620)
+    }
+}
+
+struct MacLibraryManagementSheet: View {
+    @ObservedObject var store: MacMediaLibraryStore
+    @ObservedObject var sync: MacCloudSyncManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var pathStack: [String] = ["/"]
+    @State private var entries: [MacMediaItem] = []
+    @State private var isLoading = false
+    @State private var errText: String?
+
+    private var currentPath: String {
+        pathStack.last ?? "/"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("媒体库管理").font(.title3.bold())
+                    Text("选中的收藏文件夹会展示在「媒体库」中，并通过 Cloudflare 同步到所有设备")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("完成") {
+                    Task { await store.discoverLibraryRoot(forceRefresh: false) }
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(18)
+
+            Divider()
+
+            Form {
+                Section("已加入媒体库的文件夹 (\(sync.libraryFolders.count))") {
+                    if sync.libraryFolders.isEmpty {
+                        Text("未自定义，当前自动显示默认片源目录")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(sync.libraryFolders, id: \.self) { folderPath in
+                            HStack {
+                                Image(systemName: "star.fill").foregroundStyle(.yellow)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    let name = (folderPath as NSString).lastPathComponent
+                                    Text(name.isEmpty ? folderPath : name).font(.headline)
+                                    Text(folderPath).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("移除", role: .destructive) {
+                                    sync.removeLibraryFolder(folderPath)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("浏览并选择文件夹 · \(currentPath)") {
+                    if pathStack.count > 1 {
+                        HStack {
+                            Button {
+                                pathStack.removeLast()
+                                Task { await loadCurrent() }
+                            } label: {
+                                Label("返回上一级", systemImage: "arrow.uturn.backward")
+                            }
+                            Spacer()
+                            let added = sync.isInLibrary(currentPath)
+                            Button(added ? "将当前目录移出媒体库" : "将当前目录加入媒体库") {
+                                sync.toggleLibraryFolder(currentPath)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    if isLoading && entries.isEmpty {
+                        ProgressView("正在读取目录…")
+                    } else if let errText, entries.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(errText).foregroundStyle(.secondary)
+                            Button("重试") { Task { await loadCurrent(force: true) } }
+                        }
+                    } else if entries.filter(\.isDir).isEmpty {
+                        Text("当前目录下没有子文件夹").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(entries.filter(\.isDir)) { folder in
+                            HStack {
+                                Button {
+                                    pathStack.append(folder.path)
+                                    Task { await loadCurrent() }
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
+                                        Text(folder.name)
+                                        Spacer()
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                let added = sync.isInLibrary(folder.path)
+                                Button(added ? "已加入" : "加入") {
+                                    sync.toggleLibraryFolder(folder.path)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(added ? .accentColor : .secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .frame(width: 600, height: 540)
+        .task {
+            await loadCurrent()
+        }
+    }
+
+    private func loadCurrent(force: Bool = false) async {
+        isLoading = true
+        errText = nil
+        defer { isLoading = false }
+        do {
+            let loaded = try await store.listDirectory(path: currentPath, forceRefresh: force)
+            entries = store.sortItems(loaded)
+        } catch {
+            errText = error.localizedDescription
+        }
     }
 }

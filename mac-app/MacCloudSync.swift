@@ -83,6 +83,21 @@ private struct LocalSyncState: Codable {
     var deletedMounts: [String: Int] = [:]
     var playbackProgress: [String: PlaybackProgressEntry] = [:]
     var lastSyncTime: Int?
+    var libraryFolders: [String] = []
+    var libraryFoldersUpdatedAt: Int = 0
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lastRevision = try c.decodeIfPresent(Int.self, forKey: .lastRevision) ?? 0
+        knownMounts = try c.decodeIfPresent([String].self, forKey: .knownMounts) ?? []
+        deletedMounts = try c.decodeIfPresent([String: Int].self, forKey: .deletedMounts) ?? [:]
+        playbackProgress = try c.decodeIfPresent([String: PlaybackProgressEntry].self, forKey: .playbackProgress) ?? [:]
+        lastSyncTime = try c.decodeIfPresent(Int.self, forKey: .lastSyncTime)
+        libraryFolders = try c.decodeIfPresent([String].self, forKey: .libraryFolders) ?? []
+        libraryFoldersUpdatedAt = try c.decodeIfPresent(Int.self, forKey: .libraryFoldersUpdatedAt) ?? 0
+    }
 }
 
 @MainActor
@@ -99,6 +114,7 @@ final class MacCloudSyncManager: ObservableObject {
     @Published private(set) var statusMessage = "未登录云同步"
     @Published private(set) var devices: [SyncDeviceInfo] = []
     @Published private(set) var progressRevision = 0
+    @Published private(set) var libraryFolders: [String] = []
 
     var onStateChanged: (() -> Void)?
 
@@ -266,6 +282,102 @@ final class MacCloudSyncManager: ObservableObject {
         }
     }
 
+    // MARK: - Custom Media Library Folders
+
+    static func normalizeLibraryPath(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "/" }
+        if !trimmed.hasPrefix("/") { trimmed = "/" + trimmed }
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    func isInLibrary(_ path: String) -> Bool {
+        let norm = Self.normalizeLibraryPath(path)
+        return libraryFolders.contains(norm)
+    }
+
+    func addLibraryFolder(_ path: String) {
+        let norm = Self.normalizeLibraryPath(path)
+        guard norm != "/", !localState.libraryFolders.contains(norm) else { return }
+        localState.libraryFolders.append(norm)
+        localState.libraryFoldersUpdatedAt = Int(Date().timeIntervalSince1970)
+        libraryFolders = localState.libraryFolders
+        savePersistedState()
+        onStateChanged?()
+        if isSignedIn {
+            Task { [weak self] in
+                await self?.syncIfSignedIn()
+            }
+        }
+    }
+
+    func removeLibraryFolder(_ path: String) {
+        let norm = Self.normalizeLibraryPath(path)
+        guard localState.libraryFolders.contains(norm) else { return }
+        localState.libraryFolders.removeAll { $0 == norm }
+        localState.libraryFoldersUpdatedAt = Int(Date().timeIntervalSince1970)
+        libraryFolders = localState.libraryFolders
+        savePersistedState()
+        onStateChanged?()
+        if isSignedIn {
+            Task { [weak self] in
+                await self?.syncIfSignedIn()
+            }
+        }
+    }
+
+    func toggleLibraryFolder(_ path: String) {
+        if isInLibrary(path) {
+            removeLibraryFolder(path)
+        } else {
+            addLibraryFolder(path)
+        }
+    }
+
+    private static func encodeLibraryFoldersJSON(_ folders: [String]) -> String {
+        guard let data = try? JSONEncoder().encode(folders),
+              let str = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return str
+    }
+
+    private static func decodeLibraryFoldersJSON(_ raw: String?) -> [String]? {
+        guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return nil
+        }
+        var seen: Set<String> = []
+        var clean: [String] = []
+        for item in arr {
+            let norm = normalizeLibraryPath(item)
+            if norm != "/", !seen.contains(norm) {
+                seen.insert(norm)
+                clean.append(norm)
+            }
+        }
+        return clean
+    }
+
+    private func applySyncedLibrarySettings(_ settings: [String: String], fallbackTs: Int) {
+        if let decoded = Self.decodeLibraryFoldersJSON(settings["library_folders"]) {
+            let ts = Int(settings["library_folders_ts"] ?? "") ?? fallbackTs
+            localState.libraryFolders = decoded
+            localState.libraryFoldersUpdatedAt = max(localState.libraryFoldersUpdatedAt, ts)
+            libraryFolders = decoded
+        }
+    }
+
+    private func injectLocalLibrarySettings(into settings: inout [String: String]) {
+        if localState.libraryFoldersUpdatedAt > 0 || !localState.libraryFolders.isEmpty {
+            settings["library_folders"] = Self.encodeLibraryFoldersJSON(localState.libraryFolders)
+            settings["library_folders_ts"] = "\(localState.libraryFoldersUpdatedAt)"
+        }
+    }
+
     // MARK: - Sync Engine
 
     func syncIfSignedIn() async {
@@ -313,6 +425,7 @@ final class MacCloudSyncManager: ObservableObject {
                 if let signAll = merged.settings["sign_all"] {
                     try? await saveLocalSetting(key: "sign_all", value: signAll, adminToken: adminToken)
                 }
+                applySyncedLibrarySettings(merged.settings, fallbackTs: remote.updated_at)
                 localState.playbackProgress = merged.playback_progress
                 localState.knownMounts = merged.storages.map(\.mount_path)
                 localState.deletedMounts = merged.deleted_mounts
@@ -325,13 +438,15 @@ final class MacCloudSyncManager: ObservableObject {
                 return
 
             case .pushForce:
+                var pushSettings: [String: String] = ["sign_all": localSignAll]
+                injectLocalLibrarySettings(into: &pushSettings)
                 merged = SyncPayload(
                     schema_version: 1,
                     updated_at: now,
                     updated_by: deviceDisplayName,
                     storages: localStorages.map(\.record),
                     deleted_mounts: localState.deletedMounts,
-                    settings: ["sign_all": localSignAll],
+                    settings: pushSettings,
                     playback_progress: localState.playbackProgress
                 )
 
@@ -367,7 +482,7 @@ final class MacCloudSyncManager: ObservableObject {
 
             let shouldPush: Bool
             if mode == .pushForce || remotePayload == nil {
-                shouldPush = !merged.storages.isEmpty || !merged.playback_progress.isEmpty
+                shouldPush = !merged.storages.isEmpty || !merged.playback_progress.isEmpty || !localState.libraryFolders.isEmpty
             } else if let remotePayload {
                 shouldPush = !Self.payloadsEquivalent(merged, remotePayload)
             } else {
@@ -380,6 +495,7 @@ final class MacCloudSyncManager: ObservableObject {
                 finalRevision = try await pushWithRetry(baseRevision: remote.revision, ciphertext: cipher, localStorages: localStorages, localSignAll: localSignAll, adminToken: adminToken, mode: mode, encKey: encKey)
             }
 
+            applySyncedLibrarySettings(merged.settings, fallbackTs: now)
             localState.playbackProgress = merged.playback_progress
             localState.knownMounts = merged.storages.map(\.mount_path)
             localState.deletedMounts = merged.deleted_mounts
@@ -414,13 +530,15 @@ final class MacCloudSyncManager: ObservableObject {
         let latestPayload = conflictRemote.ciphertext.isEmpty ? nil : try? Self.decryptPayload(conflictRemote.ciphertext, key: encKey)
         let retriedPayload: SyncPayload
         if mode == .pushForce || latestPayload == nil {
+            var pushSettings: [String: String] = ["sign_all": localSignAll]
+            injectLocalLibrarySettings(into: &pushSettings)
             retriedPayload = SyncPayload(
                 schema_version: 1,
                 updated_at: now,
                 updated_by: deviceDisplayName,
                 storages: localStorages.map(\.record),
                 deleted_mounts: localState.deletedMounts,
-                settings: ["sign_all": localSignAll],
+                settings: pushSettings,
                 playback_progress: localState.playbackProgress
             )
         } else {
@@ -451,13 +569,15 @@ final class MacCloudSyncManager: ObservableObject {
         now: Int
     ) -> SyncPayload {
         guard let remote else {
+            var initSettings: [String: String] = ["sign_all": localSignAll]
+            injectLocalLibrarySettings(into: &initSettings)
             return SyncPayload(
                 schema_version: 1,
                 updated_at: now,
                 updated_by: deviceDisplayName,
                 storages: localStorages,
                 deleted_mounts: localDeleted,
-                settings: ["sign_all": localSignAll],
+                settings: initSettings,
                 playback_progress: localProgress
             )
         }
@@ -499,6 +619,17 @@ final class MacCloudSyncManager: ObservableObject {
         var mergedSettings = remote.settings
         if mergedSettings["sign_all"] == nil {
             mergedSettings["sign_all"] = localSignAll
+        }
+        let remoteLibTs = Int(remote.settings["library_folders_ts"] ?? "") ?? 0
+        if localState.libraryFoldersUpdatedAt > remoteLibTs {
+            mergedSettings["library_folders"] = Self.encodeLibraryFoldersJSON(localState.libraryFolders)
+            mergedSettings["library_folders_ts"] = "\(localState.libraryFoldersUpdatedAt)"
+        } else if remoteLibTs > localState.libraryFoldersUpdatedAt, let remoteRaw = remote.settings["library_folders"] {
+            mergedSettings["library_folders"] = remoteRaw
+            mergedSettings["library_folders_ts"] = "\(remoteLibTs)"
+        } else if mergedSettings["library_folders"] == nil && !localState.libraryFolders.isEmpty {
+            mergedSettings["library_folders"] = Self.encodeLibraryFoldersJSON(localState.libraryFolders)
+            mergedSettings["library_folders_ts"] = "\(localState.libraryFoldersUpdatedAt)"
         }
 
         var mergedProgress = localProgress
@@ -918,6 +1049,7 @@ final class MacCloudSyncManager: ObservableObject {
               let decoded = try? JSONDecoder().decode(LocalSyncState.self, from: data) else { return }
         localState = decoded
         lastRevision = decoded.lastRevision
+        libraryFolders = decoded.libraryFolders
         if let ts = decoded.lastSyncTime {
             lastSyncDate = Date(timeIntervalSince1970: TimeInterval(ts))
         }

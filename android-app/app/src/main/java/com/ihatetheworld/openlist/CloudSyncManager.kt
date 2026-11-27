@@ -50,7 +50,8 @@ data class SyncUiState(
     val statusMessage: String = "未登录云同步",
     val errorMessage: String? = null,
     val devices: List<SyncDeviceInfo> = emptyList(),
-    val playbackProgress: Map<String, PlaybackProgressEntry> = emptyMap()
+    val playbackProgress: Map<String, PlaybackProgressEntry> = emptyMap(),
+    val libraryFolders: List<String> = emptyList()
 )
 
 data class SyncStorageRecord(
@@ -222,6 +223,8 @@ class CloudSyncManager private constructor(private val appContext: Context) {
     private var knownMounts: MutableList<String> = mutableListOf()
     private var deletedMounts: MutableMap<String, Long> = mutableMapOf()
     private var playbackProgress: MutableMap<String, PlaybackProgressEntry> = mutableMapOf()
+    private var libraryFolders: MutableList<String> = mutableListOf()
+    private var libraryFoldersUpdatedAt: Long = 0L
 
     private val stateFile: File get() = File(OpenListServerManager.get(appContext).rootDir, "sync_state.json")
     private val logoutMarkerFile: File get() = File(OpenListServerManager.get(appContext).rootDir, ".sync_logged_out")
@@ -349,6 +352,68 @@ class CloudSyncManager private constructor(private val appContext: Context) {
         savePersistedState(_state.value.lastRevision, _state.value.lastSyncTimeSec)
     }
 
+    fun isInLibrary(path: String): Boolean {
+        val norm = normalizeLibraryPath(path)
+        return libraryFolders.contains(norm)
+    }
+
+    fun addLibraryFolder(path: String) {
+        val norm = normalizeLibraryPath(path)
+        if (norm == "/" || libraryFolders.contains(norm)) return
+        libraryFolders.add(norm)
+        libraryFoldersUpdatedAt = System.currentTimeMillis() / 1000L
+        _state.value = _state.value.copy(libraryFolders = libraryFolders.toList())
+        savePersistedState(_state.value.lastRevision, _state.value.lastSyncTimeSec)
+        syncIfSignedInAsync()
+    }
+
+    fun removeLibraryFolder(path: String) {
+        val norm = normalizeLibraryPath(path)
+        if (!libraryFolders.remove(norm)) return
+        libraryFoldersUpdatedAt = System.currentTimeMillis() / 1000L
+        _state.value = _state.value.copy(libraryFolders = libraryFolders.toList())
+        savePersistedState(_state.value.lastRevision, _state.value.lastSyncTimeSec)
+        syncIfSignedInAsync()
+    }
+
+    fun toggleLibraryFolder(path: String) {
+        if (isInLibrary(path)) removeLibraryFolder(path) else addLibraryFolder(path)
+    }
+
+    private fun normalizeLibraryPath(raw: String): String {
+        val t = raw.trim()
+        if (t.isEmpty() || t == "/") return "/"
+        val withLeading = if (t.startsWith("/")) t else "/$t"
+        return withLeading.trimEnd('/').ifEmpty { "/" }
+    }
+
+    private fun decodeLibraryFoldersJson(raw: String?): List<String>? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val arr = JSONArray(raw)
+            val seen = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val norm = normalizeLibraryPath(arr.optString(i, ""))
+                if (norm != "/") seen.add(norm)
+            }
+            seen.toList()
+        }.getOrNull()
+    }
+
+    private fun applySyncedLibrarySettings(settings: Map<String, String>, fallbackTs: Long) {
+        val decoded = decodeLibraryFoldersJson(settings["library_folders"]) ?: return
+        val ts = settings["library_folders_ts"]?.toLongOrNull() ?: fallbackTs
+        libraryFolders = decoded.toMutableList()
+        libraryFoldersUpdatedAt = maxOf(libraryFoldersUpdatedAt, ts)
+    }
+
+    private fun injectLocalLibrarySettings(settings: MutableMap<String, String>) {
+        if (libraryFoldersUpdatedAt > 0L || libraryFolders.isNotEmpty()) {
+            settings["library_folders"] = JSONArray(libraryFolders).toString()
+            settings["library_folders_ts"] = libraryFoldersUpdatedAt.toString()
+        }
+    }
+
     suspend fun syncNow(mode: SyncMode) = withContext(Dispatchers.IO) {
         val currentKey = encKey ?: return@withContext
         if (!_state.value.isSignedIn) return@withContext
@@ -381,6 +446,7 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                     require(remotePayload != null) { "云端暂无配置快照可拉取" }
                     applyStoragesToLocal(remotePayload.storages, localStorages, adminToken)
                     remotePayload.settings["sign_all"]?.let { saveLocalSetting("sign_all", it, adminToken) }
+                    applySyncedLibrarySettings(remotePayload.settings, remotePayload.updatedAt)
                     playbackProgress = remotePayload.playbackProgress.toMutableMap()
                     knownMounts = remotePayload.storages.map { it.mountPath }.toMutableList()
                     deletedMounts = remotePayload.deletedMounts.toMutableMap()
@@ -389,19 +455,23 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                         isSyncing = false,
                         lastRevision = remote.revision,
                         lastSyncTimeSec = now,
-                        statusMessage = "已拉取云端配置 (#${remote.revision})"
+                        statusMessage = "已拉取云端配置 (#${remote.revision})",
+                        playbackProgress = playbackProgress.toMap(),
+                        libraryFolders = libraryFolders.toList()
                     )
                     return@withLock
                 }
 
                 val merged: SyncPayload = if (mode == SyncMode.PUSH_FORCE) {
+                    val pushSettings = mutableMapOf("sign_all" to localSignAll)
+                    injectLocalLibrarySettings(pushSettings)
                     SyncPayload(
                         schemaVersion = 1,
                         updatedAt = now,
                         updatedBy = deviceDisplayName,
                         storages = localStorages.map { it.second },
                         deletedMounts = deletedMounts.toMap(),
-                        settings = mapOf("sign_all" to localSignAll),
+                        settings = pushSettings,
                         playbackProgress = playbackProgress.toMap()
                     )
                 } else {
@@ -433,7 +503,7 @@ class CloudSyncManager private constructor(private val appContext: Context) {
 
                 val shouldPush = when {
                     mode == SyncMode.PUSH_FORCE || remotePayload == null ->
-                        merged.storages.isNotEmpty() || merged.playbackProgress.isNotEmpty()
+                        merged.storages.isNotEmpty() || merged.playbackProgress.isNotEmpty() || libraryFolders.isNotEmpty()
                     else -> !payloadsEquivalent(merged, remotePayload)
                 }
 
@@ -443,6 +513,7 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                     finalRev = pushWithRetry(remote.revision, cipher, localStorages, localSignAll, adminToken, mode, currentKey)
                 }
 
+                applySyncedLibrarySettings(merged.settings, now)
                 playbackProgress = merged.playbackProgress.toMutableMap()
                 knownMounts = merged.storages.map { it.mountPath }.toMutableList()
                 deletedMounts = merged.deletedMounts.toMutableMap()
@@ -453,7 +524,8 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                     lastRevision = finalRev,
                     lastSyncTimeSec = now,
                     statusMessage = "已同步 (#$finalRev)",
-                    playbackProgress = playbackProgress.toMap()
+                    playbackProgress = playbackProgress.toMap(),
+                    libraryFolders = libraryFolders.toList()
                 )
             } catch (e: Throwable) {
                 _state.value = _state.value.copy(
@@ -500,7 +572,9 @@ class CloudSyncManager private constructor(private val appContext: Context) {
             val latestPayload = if (latestCipher.isNotEmpty()) runCatching { decryptPayload(latestCipher, key) }.getOrNull() else null
             val now = System.currentTimeMillis() / 1000L
             val retried = if (mode == SyncMode.PUSH_FORCE || latestPayload == null) {
-                SyncPayload(1, now, deviceDisplayName, localStorages.map { it.second }, deletedMounts.toMap(), mapOf("sign_all" to localSignAll), playbackProgress.toMap())
+                val pushSettings = mutableMapOf("sign_all" to localSignAll)
+                injectLocalLibrarySettings(pushSettings)
+                SyncPayload(1, now, deviceDisplayName, localStorages.map { it.second }, deletedMounts.toMap(), pushSettings, playbackProgress.toMap())
             } else {
                 val m = mergePayloads(localStorages.map { it.second }, localSignAll, deletedMounts, playbackProgress, latestPayload, now)
                 applyStoragesToLocal(m.storages, localStorages, adminToken)
@@ -532,7 +606,9 @@ class CloudSyncManager private constructor(private val appContext: Context) {
         now: Long
     ): SyncPayload {
         if (remote == null) {
-            return SyncPayload(1, now, deviceDisplayName, localStorages, localDeleted, mapOf("sign_all" to localSignAll), localProgress)
+            val initSettings = mutableMapOf("sign_all" to localSignAll)
+            injectLocalLibrarySettings(initSettings)
+            return SyncPayload(1, now, deviceDisplayName, localStorages, localDeleted, initSettings, localProgress)
         }
         val mergedDeleted = localDeleted.toMutableMap()
         remote.deletedMounts.forEach { (path, ts) ->
@@ -560,6 +636,17 @@ class CloudSyncManager private constructor(private val appContext: Context) {
 
         val mergedSettings = remote.settings.toMutableMap()
         if (!mergedSettings.containsKey("sign_all")) mergedSettings["sign_all"] = localSignAll
+        val remoteLibTs = remote.settings["library_folders_ts"]?.toLongOrNull() ?: 0L
+        if (libraryFoldersUpdatedAt > remoteLibTs) {
+            mergedSettings["library_folders"] = JSONArray(libraryFolders).toString()
+            mergedSettings["library_folders_ts"] = libraryFoldersUpdatedAt.toString()
+        } else if (remoteLibTs > libraryFoldersUpdatedAt && remote.settings.containsKey("library_folders")) {
+            mergedSettings["library_folders"] = remote.settings["library_folders"] ?: "[]"
+            mergedSettings["library_folders_ts"] = remoteLibTs.toString()
+        } else if (!mergedSettings.containsKey("library_folders") && libraryFolders.isNotEmpty()) {
+            mergedSettings["library_folders"] = JSONArray(libraryFolders).toString()
+            mergedSettings["library_folders_ts"] = libraryFoldersUpdatedAt.toString()
+        }
 
         val mergedProgress = localProgress.toMutableMap()
         remote.playbackProgress.forEach { (path, entry) ->
@@ -765,10 +852,21 @@ class CloudSyncManager private constructor(private val appContext: Context) {
             playbackProgress = mutableMapOf<String, PlaybackProgressEntry>().apply {
                 progObj.keys().forEach { k -> put(k, PlaybackProgressEntry.fromJson(progObj.getJSONObject(k))) }
             }
+            val libArr = o.optJSONArray("library_folders")
+            libraryFolders = if (libArr != null) {
+                MutableList(libArr.length()) { i -> normalizeLibraryPath(libArr.optString(i, "")) }
+                    .filter { it != "/" }
+                    .distinct()
+                    .toMutableList()
+            } else {
+                mutableListOf()
+            }
+            libraryFoldersUpdatedAt = o.optLong("library_folders_ts", 0L)
             _state.value = _state.value.copy(
                 lastRevision = rev,
                 lastSyncTimeSec = syncTs,
-                playbackProgress = playbackProgress.toMap()
+                playbackProgress = playbackProgress.toMap(),
+                libraryFolders = libraryFolders.toList()
             )
         }
     }
@@ -782,6 +880,8 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                 put("known_mounts", JSONArray(knownMounts))
                 put("deleted_mounts", JSONObject().apply { deletedMounts.forEach { (k, v) -> put(k, v) } })
                 put("playback_progress", JSONObject().apply { playbackProgress.forEach { (k, v) -> put(k, v.toJson()) } })
+                put("library_folders", JSONArray(libraryFolders))
+                put("library_folders_ts", libraryFoldersUpdatedAt)
             }
             stateFile.writeText(o.toString())
         }

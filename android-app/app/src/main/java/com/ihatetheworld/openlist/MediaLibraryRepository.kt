@@ -141,13 +141,18 @@ class MediaLibraryRepository private constructor(private val appContext: Context
         return current to items
     }
 
-    suspend fun search(query: String, startPath: String = "/"): List<MediaEntry> {
+    suspend fun search(query: String, startPaths: List<String> = emptyList()): List<MediaEntry> {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return emptyList()
         val results = mutableListOf<MediaEntry>()
         val queue = ArrayDeque<String>()
         val visited = HashSet<String>()
-        queue.addLast(normalizePath(startPath))
+        if (startPaths.isEmpty()) {
+            queue.addLast("/")
+        } else {
+            startPaths.map { normalizePath(it) }.distinct().forEach { queue.addLast(it) }
+            if (!queue.contains("/")) queue.addLast("/")
+        }
         var scannedDirs = 0
 
         while (queue.isNotEmpty() && scannedDirs < 100 && results.size < 80) {

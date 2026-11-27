@@ -57,12 +57,22 @@ struct ManagedStorage: Identifiable, Hashable {
     let webdavPolicy: String
 }
 
+struct LibraryFolderSection: Identifiable, Hashable {
+    var id: String { folderPath }
+    let folderPath: String
+    let folderTitle: String
+    let items: [MediaItem]
+    let error: String?
+}
+
 @MainActor
 final class MediaLibraryStore: ObservableObject {
     static let shared = MediaLibraryStore()
 
     @Published var libraryRootPath: String = "/"
     @Published var libraryItems: [MediaItem] = []
+    @Published var librarySections: [LibraryFolderSection] = []
+    @Published var isUsingCustomLibraryFolders = false
     @Published var isLoadingLibrary = false
     @Published var libraryError: String?
 
@@ -91,6 +101,31 @@ final class MediaLibraryStore: ObservableObject {
         defer { isLoadingLibrary = false }
         do {
             try await OpenListServerManager.shared.ensureRunning()
+            let customFolders = CloudSyncManager.shared.libraryFolders
+            if !customFolders.isEmpty {
+                isUsingCustomLibraryFolders = true
+                var sections: [LibraryFolderSection] = []
+                var flatItems: [MediaItem] = []
+                for folderPath in customFolders {
+                    let norm = CloudSyncManager.normalizeLibraryPath(folderPath)
+                    let title = (norm as NSString).lastPathComponent
+                    let folderTitle = title.isEmpty ? norm : title
+                    do {
+                        let entries = try await listDirectory(path: norm, forceRefresh: forceRefresh)
+                        let sorted = sortMediaItems(entries)
+                        sections.append(LibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: sorted, error: nil))
+                        flatItems.append(contentsOf: sorted)
+                    } catch {
+                        sections.append(LibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: [], error: error.localizedDescription))
+                    }
+                }
+                librarySections = sections
+                libraryRootPath = customFolders.first ?? "/"
+                libraryItems = flatItems
+                return
+            }
+
+            isUsingCustomLibraryFolders = false
             let rootEntries = try await listDirectory(path: "/", forceRefresh: forceRefresh)
             var chosen = "/"
 
@@ -106,7 +141,11 @@ final class MediaLibraryStore: ObservableObject {
 
             libraryRootPath = chosen
             let items = try await listDirectory(path: chosen, forceRefresh: forceRefresh)
-            libraryItems = sortMediaItems(items)
+            let sorted = sortMediaItems(items)
+            libraryItems = sorted
+            let last = (chosen as NSString).lastPathComponent
+            let title = chosen == "/" ? "默认片源根目录" : (last.isEmpty ? chosen : last)
+            librarySections = [LibraryFolderSection(folderPath: chosen, folderTitle: title, items: sorted, error: nil)]
         } catch {
             libraryError = error.localizedDescription
         }
@@ -176,8 +215,11 @@ final class MediaLibraryStore: ObservableObject {
 
         var results: [MediaItem] = []
         var seenPaths: Set<String> = []
-        var queue: [(path: String, depth: Int)] = [(libraryRootPath, 0)]
-        if libraryRootPath != "/" {
+        var queue: [(path: String, depth: Int)] = CloudSyncManager.shared.libraryFolders.map { ($0, 0) }
+        if !queue.contains(where: { $0.path == libraryRootPath }) {
+            queue.append((libraryRootPath, 0))
+        }
+        if libraryRootPath != "/" && !queue.contains(where: { $0.path == "/" }) {
             queue.append(("/", 0))
         }
         var visitedDirs = 0
