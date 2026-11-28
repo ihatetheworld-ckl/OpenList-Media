@@ -249,7 +249,7 @@ fun RemotePosterImage(
 
 class MediaMetadataManager private constructor(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cacheFile = File(appContext.filesDir, "media_meta_cache.json")
+    private val cacheFile = File(appContext.filesDir, "media_meta_cache_v3.json")
     private val inFlight = java.util.Collections.synchronizedSet(HashSet<String>())
     private val semaphore = Semaphore(4)
 
@@ -326,8 +326,16 @@ class MediaMetadataManager private constructor(private val appContext: Context) 
         if (!inFlight.add(norm)) return
         try {
             val childNames = if (entry.isDir) {
-                runCatching { repository.listDirectory(entry.path, refresh = false).take(8).map { it.name } }
-                    .getOrDefault(emptyList())
+                runCatching {
+                    val sub = repository.listDirectory(entry.path, refresh = false)
+                    val names = sub.take(8).map { it.name }.toMutableList()
+                    val dirs = sub.filter { it.isDir }
+                    if (sub.size <= 2 && dirs.size == 1) {
+                        val grand = repository.listDirectory(dirs[0].path, refresh = false)
+                        names.addAll(grand.take(4).map { it.name })
+                    }
+                    names
+                }.getOrDefault(emptyList())
             } else emptyList()
 
             val body = JSONObject().apply {

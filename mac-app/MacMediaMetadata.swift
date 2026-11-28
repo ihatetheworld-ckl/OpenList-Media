@@ -171,7 +171,7 @@ final class MacMediaMetadataStore: ObservableObject {
 
     private var cacheFileURL: URL {
         let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache.json")
+        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache_v3.json")
     }
 
     private init() {
@@ -230,6 +230,11 @@ final class MacMediaMetadataStore: ObservableObject {
         if item.isDir {
             if let children = try? await store.listDirectory(path: item.path, forceRefresh: false) {
                 childrenNames = children.prefix(8).map(\.name)
+                let dirs = children.filter(\.isDir)
+                if children.count <= 2, dirs.count == 1, let onlySub = dirs.first,
+                   let grand = try? await store.listDirectory(path: onlySub.path, forceRefresh: false) {
+                    childrenNames.append(contentsOf: grand.prefix(4).map(\.name))
+                }
             }
         }
 
@@ -537,31 +542,37 @@ struct MacMediaDetailView: View {
         }
     }
 
+    private var isCollectionItem: Bool {
+        meta?.is_collection == true || meta?.media_type == "collection"
+    }
+
     private var actionButtonsRow: some View {
         HStack(spacing: 12) {
-            if let primary = primaryPlayable {
-                Button {
-                    store.playVideo(at: primary.path)
-                } label: {
-                    if let resume = savedResumeEntry {
-                        Label("继续观看 \(formatSeconds(resume.position))", systemImage: "play.fill")
-                            .font(.headline)
-                    } else {
-                        Label("立即播放", systemImage: "play.fill")
+            if !isCollectionItem {
+                if let primary = primaryPlayable {
+                    Button {
+                        store.playVideo(at: primary.path)
+                    } label: {
+                        if let resume = savedResumeEntry {
+                            Label("继续观看 \(formatSeconds(resume.position))", systemImage: "play.fill")
+                                .font(.headline)
+                        } else {
+                            Label("立即播放", systemImage: "play.fill")
+                                .font(.headline)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                } else if item.isDir {
+                    Button {
+                        store.playDirectoryPrimaryVideo(at: item.path)
+                    } label: {
+                        Label("播放主影片", systemImage: "play.fill")
                             .font(.headline)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-            } else if item.isDir {
-                Button {
-                    store.playDirectoryPrimaryVideo(at: item.path)
-                } label: {
-                    Label("播放主影片", systemImage: "play.fill")
-                        .font(.headline)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
             }
 
             Button {
@@ -576,10 +587,12 @@ struct MacMediaDetailView: View {
         }
     }
 
+    private let collectionColumns = [GridItem(.adaptive(minimum: 145, maximum: 180), spacing: 16)]
+
     private var directoryContentsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("片源内容 (\(childItems.count))")
+                Text(isCollectionItem ? "合集影片 (\(childItems.count))" : "片源内容 (\(childItems.count))")
                     .font(.title3.bold())
                 if isLoadingChildren {
                     ProgressView().controlSize(.small)
@@ -589,6 +602,56 @@ struct MacMediaDetailView: View {
             if childItems.isEmpty && !isLoadingChildren {
                 Text("目录下暂无可读文件")
                     .foregroundStyle(.secondary)
+            } else if isCollectionItem {
+                LazyVGrid(columns: collectionColumns, spacing: 18) {
+                    ForEach(childItems) { child in
+                        let cMeta = metaStore.metadata(for: child.path)
+                        NavigationLink(value: MacDetailDestination(item: child)) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack {
+                                    MacRemoteImage(relativePath: cMeta?.poster_path, contentMode: .fill) {
+                                        ZStack(alignment: .bottomLeading) {
+                                            LinearGradient(
+                                                colors: [Color(red: 0.16, green: 0.24, blue: 0.40), Color(red: 0.08, green: 0.12, blue: 0.22)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                            Image(systemName: child.isDir ? "film.stack.fill" : "play.rectangle.fill")
+                                                .font(.title2)
+                                                .foregroundStyle(.white.opacity(0.88))
+                                                .padding(10)
+                                        }
+                                    }
+                                    VStack {
+                                        HStack {
+                                            if let r = cMeta?.displayRating {
+                                                Label(r, systemImage: "star.fill")
+                                                    .font(.caption2.bold())
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(.black.opacity(0.62), in: Capsule())
+                                                    .foregroundStyle(.yellow)
+                                            }
+                                            Spacer()
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(6)
+                                }
+                                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text(cMeta?.matched == true ? (cMeta?.title ?? child.displayTitle) : child.displayTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .foregroundStyle(.primary)
+                                if let y = cMeta?.year, cMeta?.matched == true, !y.isEmpty {
+                                    Text(y).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             } else {
                 LazyVStack(spacing: 8) {
                     ForEach(childItems) { child in

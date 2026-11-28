@@ -1293,8 +1293,22 @@ private fun MediaPosterCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val isColl = metadata?.isCollection == true || metadata?.mediaType == "collection"
                     val rating = metadata?.displayRating()
-                    if (rating != null) {
+                    if (isColl) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.90f)
+                        ) {
+                            Text(
+                                text = "合集",
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    } else if (rating != null) {
                         Surface(
                             shape = CircleShape,
                             color = Color.Black.copy(alpha = 0.65f)
@@ -1399,6 +1413,7 @@ private fun MediaDetailOverlayScreen(
         }
     }
 
+    val isCollectionItem = meta?.isCollection == true || meta?.mediaType == "collection"
     val playableVideos = remember(entry, childItems) {
         if (entry.isVideo) listOf(entry) else childItems.filter { it.isVideo }
     }
@@ -1588,21 +1603,26 @@ private fun MediaDetailOverlayScreen(
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Button(
-                        onClick = {
-                            primaryPlayable?.let { onPlayVideo(it.path) }
-                        },
-                        enabled = primaryPlayable != null,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (savedProgress != null) "继续观看" else "立即播放",
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    if (!isCollectionItem) {
+                        Button(
+                            onClick = {
+                                primaryPlayable?.let { onPlayVideo(it.path) }
+                            },
+                            enabled = primaryPlayable != null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (savedProgress != null) "继续观看" else "立即播放",
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
-                    OutlinedButton(onClick = onOpenRematch) {
+                    OutlinedButton(
+                        onClick = onOpenRematch,
+                        modifier = if (isCollectionItem) Modifier.fillMaxWidth() else Modifier
+                    ) {
                         Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("修正匹配")
@@ -1705,7 +1725,7 @@ private fun MediaDetailOverlayScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "片源内容 (${childItems.size})",
+                            text = if (isCollectionItem) "合集影片 (${childItems.size})" else "片源内容 (${childItems.size})",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -1715,66 +1735,93 @@ private fun MediaDetailOverlayScreen(
                         }
                     }
                 }
-                items(childItems, key = { it.path }) { child ->
-                    val childMeta = metadataMap[metadataManager.normalizePath(child.path)]
-                    ElevatedCard(
-                        onClick = {
-                            if (child.isDir) onOpenChildDir(child)
-                            else if (child.isVideo) onPlayVideo(child.path)
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
+                if (isCollectionItem) {
+                    val rows = childItems.chunked(3)
+                    items(rows) { rowItems ->
                         Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            if (childMeta?.posterPath != null && childMeta.matched) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier
-                                        .width(38.dp)
-                                        .height(54.dp)
-                                ) {
-                                    RemotePosterImage(
-                                        relativePath = childMeta.posterPath,
+                            rowItems.forEach { child ->
+                                val childMeta = metadataMap[metadataManager.normalizePath(child.path)]
+                                Box(modifier = Modifier.weight(1f)) {
+                                    MediaPosterCard(
+                                        entry = child,
+                                        metadata = childMeta,
                                         serverUrl = syncState.serverUrl,
-                                        modifier = Modifier.fillMaxSize(),
-                                        fallback = {}
+                                        onClick = { onOpenChildDir(child) }
                                     )
                                 }
-                            } else {
-                                Icon(
-                                    imageVector = if (child.isDir) Icons.Rounded.Folder else if (child.isVideo) Icons.Rounded.PlayArrow else Icons.Rounded.FolderOpen,
-                                    contentDescription = null,
-                                    tint = if (child.isVideo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = childMeta?.title?.takeIf { childMeta.matched && it.isNotBlank() } ?: child.cleanTitle,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = child.name,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            repeat(3 - rowItems.size) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
-                            if (!child.isDir && child.size > 0L) {
-                                Text(
-                                    text = MediaLibraryRepository.formatSize(child.size),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                        }
+                    }
+                } else {
+                    items(childItems, key = { it.path }) { child ->
+                        val childMeta = metadataMap[metadataManager.normalizePath(child.path)]
+                        ElevatedCard(
+                            onClick = {
+                                if (child.isDir) onOpenChildDir(child)
+                                else if (child.isVideo) onPlayVideo(child.path)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                if (childMeta?.posterPath != null && childMeta.matched) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier
+                                            .width(38.dp)
+                                            .height(54.dp)
+                                    ) {
+                                        RemotePosterImage(
+                                            relativePath = childMeta.posterPath,
+                                            serverUrl = syncState.serverUrl,
+                                            modifier = Modifier.fillMaxSize(),
+                                            fallback = {}
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = if (child.isDir) Icons.Rounded.Folder else if (child.isVideo) Icons.Rounded.PlayArrow else Icons.Rounded.FolderOpen,
+                                        contentDescription = null,
+                                        tint = if (child.isVideo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = childMeta?.title?.takeIf { childMeta.matched && it.isNotBlank() } ?: child.cleanTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = child.name,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!child.isDir && child.size > 0L) {
+                                    Text(
+                                        text = MediaLibraryRepository.formatSize(child.size),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }

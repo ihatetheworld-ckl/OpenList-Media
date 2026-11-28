@@ -606,7 +606,14 @@ private struct MediaGridCard: View {
 
                 VStack {
                     HStack(spacing: 6) {
-                        if let rating = metadata?.displayRating {
+                        if metadata?.is_collection == true || metadata?.media_type == "collection" {
+                            Text("合集")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.9), in: Capsule())
+                                .foregroundStyle(.white)
+                        } else if let rating = metadata?.displayRating {
                             HStack(spacing: 3) {
                                 Image(systemName: "star.fill")
                                     .font(.system(size: 9))
@@ -701,6 +708,12 @@ struct MediaDetailView: View {
         return saved
     }
 
+    private var isCollectionItem: Bool {
+        meta?.is_collection == true || meta?.media_type == "collection"
+    }
+
+    private let collectionColumns = [GridItem(.adaptive(minimum: 112, maximum: 165), spacing: 14)]
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -791,29 +804,31 @@ struct MediaDetailView: View {
                     }
 
                     HStack(spacing: 12) {
-                        if let primary = primaryPlayable {
-                            Button {
-                                store.playVideo(at: primary.path)
-                            } label: {
-                                if let resume = savedResumeEntry {
-                                    Label("继续观看 \(formatSeconds(resume.position))", systemImage: "play.fill")
-                                        .frame(maxWidth: .infinity)
-                                } else {
-                                    Label("立即播放", systemImage: "play.fill")
+                        if !isCollectionItem {
+                            if let primary = primaryPlayable {
+                                Button {
+                                    store.playVideo(at: primary.path)
+                                } label: {
+                                    if let resume = savedResumeEntry {
+                                        Label("继续观看 \(formatSeconds(resume.position))", systemImage: "play.fill")
+                                            .frame(maxWidth: .infinity)
+                                    } else {
+                                        Label("立即播放", systemImage: "play.fill")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                            } else if item.isDir {
+                                Button {
+                                    store.playDirectoryPrimaryVideo(at: item.path)
+                                } label: {
+                                    Label("播放主影片", systemImage: "play.fill")
                                         .frame(maxWidth: .infinity)
                                 }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                        } else if item.isDir {
-                            Button {
-                                store.playDirectoryPrimaryVideo(at: item.path)
-                            } label: {
-                                Label("播放主影片", systemImage: "play.fill")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
                         }
 
                         Button {
@@ -874,27 +889,38 @@ struct MediaDetailView: View {
                     if item.isDir {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text("片源内容 (\(childItems.count))")
+                                Text(isCollectionItem ? "合集影片 (\(childItems.count))" : "片源内容 (\(childItems.count))")
                                     .font(.headline)
                                 if isLoadingChildren {
                                     ProgressView()
                                 }
                             }
-                            ForEach(childItems) { child in
-                                if child.isDir {
-                                    NavigationLink(value: MediaDetailDestination(item: child)) {
-                                        detailChildRow(child)
-                                    }
-                                    .buttonStyle(.plain)
-                                } else {
-                                    Button {
-                                        if child.isVideo {
-                                            store.playVideo(at: child.path)
+                            if isCollectionItem {
+                                LazyVGrid(columns: collectionColumns, spacing: 16) {
+                                    ForEach(childItems) { child in
+                                        NavigationLink(value: MediaDetailDestination(item: child)) {
+                                            MediaGridCard(item: child, metadata: metaStore.metadata(for: child.path))
                                         }
-                                    } label: {
-                                        detailChildRow(child)
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
+                                }
+                            } else {
+                                ForEach(childItems) { child in
+                                    if child.isDir {
+                                        NavigationLink(value: MediaDetailDestination(item: child)) {
+                                            detailChildRow(child)
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        Button {
+                                            if child.isVideo {
+                                                store.playVideo(at: child.path)
+                                            }
+                                        } label: {
+                                            detailChildRow(child)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
                             }
                         }

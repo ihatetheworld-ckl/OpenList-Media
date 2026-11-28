@@ -983,7 +983,14 @@ private struct MacMediaCard: View {
 
                 VStack {
                     HStack(spacing: 6) {
-                        if let rating = metadata?.displayRating {
+                        if metadata?.is_collection == true || metadata?.media_type == "collection" {
+                            Text("合集")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.88), in: Capsule())
+                                .foregroundStyle(.white)
+                        } else if let rating = metadata?.displayRating {
                             HStack(spacing: 3) {
                                 Image(systemName: "star.fill")
                                     .font(.system(size: 9))

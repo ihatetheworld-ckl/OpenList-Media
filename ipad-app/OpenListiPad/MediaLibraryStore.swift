@@ -682,7 +682,7 @@ final class MediaMetadataStore: ObservableObject {
 
     private var cacheFileURL: URL {
         let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache.json")
+        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache_v3.json")
     }
 
     private init() {
@@ -741,6 +741,12 @@ final class MediaMetadataStore: ObservableObject {
         if item.isDir {
             if let children = try? await store.listDirectory(path: item.path, forceRefresh: false) {
                 childrenNames = children.prefix(8).map(\.name)
+                let dirs = children.filter(\.isDir)
+                if children.count <= 2 && dirs.count == 1, let onlySub = dirs.first {
+                    if let grand = try? await store.listDirectory(path: onlySub.path, forceRefresh: false) {
+                        childrenNames.append(contentsOf: grand.prefix(4).map(\.name))
+                    }
+                }
             }
         }
 
