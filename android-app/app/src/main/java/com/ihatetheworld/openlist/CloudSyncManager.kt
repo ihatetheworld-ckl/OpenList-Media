@@ -508,15 +508,18 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                 }
 
                 var finalRev = remote.revision
+                var finalPayload = merged
                 if (shouldPush) {
                     val cipher = encryptPayload(merged, currentKey)
-                    finalRev = pushWithRetry(remote.revision, cipher, localStorages, localSignAll, adminToken, mode, currentKey)
+                    val pushed = pushWithRetry(remote.revision, merged, cipher, localStorages, localSignAll, adminToken, mode, currentKey)
+                    finalRev = pushed.first
+                    finalPayload = pushed.second
                 }
 
-                applySyncedLibrarySettings(merged.settings, now)
-                playbackProgress = merged.playbackProgress.toMutableMap()
-                knownMounts = merged.storages.map { it.mountPath }.toMutableList()
-                deletedMounts = merged.deletedMounts.toMutableMap()
+                applySyncedLibrarySettings(finalPayload.settings, now)
+                playbackProgress = finalPayload.playbackProgress.toMutableMap()
+                knownMounts = finalPayload.storages.map { it.mountPath }.toMutableList()
+                deletedMounts = finalPayload.deletedMounts.toMutableMap()
                 savePersistedState(finalRev, now)
 
                 _state.value = _state.value.copy(
@@ -540,13 +543,14 @@ class CloudSyncManager private constructor(private val appContext: Context) {
 
     private fun pushWithRetry(
         baseRevision: Int,
+        payload: SyncPayload,
         ciphertext: String,
         localStorages: List<Pair<Int, SyncStorageRecord>>,
         localSignAll: String,
         adminToken: String,
         mode: SyncMode,
         key: ByteArray
-    ): Int {
+    ): Pair<Int, SyncPayload> {
         val (code, body) = workerRequest(
             _state.value.serverUrl,
             "PUT",
@@ -563,7 +567,7 @@ class CloudSyncManager private constructor(private val appContext: Context) {
             error("云同步登录已过期，请重新登录")
         }
         if (code == 200) {
-            return JSONObject(body).getInt("revision")
+            return JSONObject(body).getInt("revision") to payload
         }
         if (code == 409) {
             val latest = JSONObject(body).getJSONObject("latest")
@@ -592,7 +596,7 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                 },
                 token
             )
-            if (code2 == 200) return JSONObject(body2).getInt("revision")
+            if (code2 == 200) return JSONObject(body2).getInt("revision") to retried
         }
         error(extractError(body) ?: "上传云端快照失败（HTTP $code）")
     }

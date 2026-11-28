@@ -166,7 +166,7 @@ struct MPVPlayerScreen: View {
                     pushImmediately: pushNow
                 )
             }
-            if item.initialPosition > 15 {
+            if item.initialPosition >= 3 {
                 resumeToastText = "已从 \(formatTime(item.initialPosition)) 继续播放"
                 Task {
                     try? await Task.sleep(nanoseconds: 3_500_000_000)

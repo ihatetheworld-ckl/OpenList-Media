@@ -303,7 +303,7 @@ final class MacBackendController: ObservableObject {
         var args = ["--no-stdin", "--mpv-force-media-title=\(title)"]
         if let subtitle { args += ["--mpv-sub-files=\(subtitle.path)", "--mpv-sid=auto"] }
         if let saved = MacCloudSyncManager.shared.savedProgress(for: path),
-           saved.position > 15,
+           saved.position >= 3,
            (saved.duration <= 0 || saved.position < saved.duration - 30) {
             args += ["--mpv-start=\(Int(saved.position))"]
         }

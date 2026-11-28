@@ -112,6 +112,7 @@ final class CloudSyncManager: ObservableObject {
     @Published private(set) var statusMessage = "未登录云同步"
     @Published var errorMessage: String?
     @Published private(set) var devices: [SyncDeviceInfo] = []
+    @Published private(set) var playbackProgress: [String: PlaybackProgressEntry] = [:]
     @Published private(set) var libraryFolders: [String] = []
 
     private let fm = FileManager.default
@@ -122,6 +123,7 @@ final class CloudSyncManager: ObservableObject {
     private var encKey: SymmetricKey?
     private var localState = LocalSyncState()
     private var progressSyncTask: Task<Void, Never>?
+    private var pendingMergeSync = false
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -153,8 +155,8 @@ final class CloudSyncManager: ObservableObject {
     }
 
     var allPlaybackProgressSorted: [(path: String, entry: PlaybackProgressEntry)] {
-        localState.playbackProgress
-            .filter { $0.value.position > 15 && $0.value.duration > 30 }
+        playbackProgress
+            .filter { $0.value.position >= 3 && $0.value.duration > 30 }
             .sorted { $0.value.updated_at > $1.value.updated_at }
             .map { (path: $0.key, entry: $0.value) }
     }
@@ -373,6 +375,7 @@ final class CloudSyncManager: ObservableObject {
             updated_at: now,
             device: deviceDisplayName
         )
+        playbackProgress = localState.playbackProgress
         savePersistedState()
 
         if pushImmediately && isSignedIn {
@@ -392,11 +395,22 @@ final class CloudSyncManager: ObservableObject {
 
     func syncNow(mode: SyncMode) async throws {
         guard isSignedIn, let encKey else { return }
-        if isSyncing { return }
+        if isSyncing {
+            pendingMergeSync = true
+            return
+        }
         isSyncing = true
         errorMessage = nil
         statusMessage = "正在同步云端配置…"
-        defer { isSyncing = false }
+        defer {
+            isSyncing = false
+            if pendingMergeSync {
+                pendingMergeSync = false
+                Task { [weak self] in
+                    try? await self?.syncNow(mode: .merge)
+                }
+            }
+        }
 
         do {
             try await OpenListServerManager.shared.ensureRunning()
@@ -432,6 +446,7 @@ final class CloudSyncManager: ObservableObject {
                 }
                 applySyncedLibrarySettings(merged.settings, fallbackTs: remote.updated_at)
                 localState.playbackProgress = merged.playback_progress
+                playbackProgress = merged.playback_progress
                 localState.knownMounts = merged.storages.map(\.mount_path)
                 localState.deletedMounts = merged.deleted_mounts
                 localState.lastRevision = remote.revision
@@ -499,15 +514,19 @@ final class CloudSyncManager: ObservableObject {
             }
 
             var finalRevision = remote.revision
+            var finalPayload = merged
             if shouldPush {
                 let cipher = try Self.encryptPayload(merged, key: encKey)
-                finalRevision = try await pushWithRetry(baseRevision: remote.revision, ciphertext: cipher, localStorages: localStorages, localSignAll: localSignAll, adminToken: adminToken, mode: mode, encKey: encKey)
+                let pushed = try await pushWithRetry(baseRevision: remote.revision, payload: merged, ciphertext: cipher, localStorages: localStorages, localSignAll: localSignAll, adminToken: adminToken, mode: mode, encKey: encKey)
+                finalRevision = pushed.revision
+                finalPayload = pushed.payload
             }
 
-            applySyncedLibrarySettings(merged.settings, fallbackTs: now)
-            localState.playbackProgress = merged.playback_progress
-            localState.knownMounts = merged.storages.map(\.mount_path)
-            localState.deletedMounts = merged.deleted_mounts
+            applySyncedLibrarySettings(finalPayload.settings, fallbackTs: now)
+            localState.playbackProgress = finalPayload.playback_progress
+            playbackProgress = finalPayload.playback_progress
+            localState.knownMounts = finalPayload.storages.map(\.mount_path)
+            localState.deletedMounts = finalPayload.deleted_mounts
             localState.lastRevision = finalRevision
             localState.lastSyncTime = now
             savePersistedState()
@@ -524,16 +543,17 @@ final class CloudSyncManager: ObservableObject {
 
     private func pushWithRetry(
         baseRevision: Int,
+        payload: SyncPayload,
         ciphertext: String,
         localStorages: [LocalStorageItem],
         localSignAll: String,
         adminToken: String,
         mode: SyncMode,
         encKey: SymmetricKey
-    ) async throws -> Int {
+    ) async throws -> (revision: Int, payload: SyncPayload) {
         let first = try await putRemoteSnapshot(baseRevision: baseRevision, ciphertext: ciphertext)
         if let rev = first.newRevision {
-            return rev
+            return (rev, payload)
         }
         guard let conflictRemote = first.conflictLatest else {
             throw OpenListError("云端同步版本冲突。")
@@ -569,7 +589,7 @@ final class CloudSyncManager: ObservableObject {
         guard let rev = second.newRevision else {
             throw OpenListError("云端并发冲突，请稍后重试。")
         }
-        return rev
+        return (rev, retriedPayload)
     }
 
     private func mergePayloads(
@@ -1066,6 +1086,7 @@ final class CloudSyncManager: ObservableObject {
               let decoded = try? JSONDecoder().decode(LocalSyncState.self, from: data) else { return }
         localState = decoded
         lastRevision = decoded.lastRevision
+        playbackProgress = decoded.playbackProgress
         libraryFolders = decoded.libraryFolders
         if let ts = decoded.lastSyncTime {
             lastSyncDate = Date(timeIntervalSince1970: TimeInterval(ts))

@@ -132,6 +132,8 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private var isHdr = false
     private var lastTimePublishMs = 0L
     private var lastProgressSaveMs = 0L
+    @Volatile private var latestPos = 0.0
+    @Volatile private var latestDur = 0.0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -202,7 +204,7 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         instance.setOptionString("network-timeout", "30")
         instance.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,tcp_nodelay=1")
 
-        if (initialPos > 15.0) {
+        if (initialPos >= 3.0) {
             instance.setOptionString("start", String.format("%.1f", initialPos))
         }
 
@@ -257,6 +259,9 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     override fun eventProperty(property: String) {}
 
     override fun eventProperty(property: String, value: Boolean) {
+        if (property == "pause" && value && latestPos >= 3.0 && latestDur > 30.0) {
+            CloudSyncManager.get(this).recordPlaybackProgress(videoPath, latestPos, latestDur, pushImmediately = true)
+        }
         runOnUiThread {
             when (property) {
                 "pause" -> isPausedState = value
@@ -279,16 +284,20 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         val nowMs = System.currentTimeMillis()
         when (property) {
             "time-pos" -> {
-                if (nowMs - lastProgressSaveMs >= 15000L && value > 5.0 && durationState > 30.0) {
+                latestPos = value
+                if (nowMs - lastProgressSaveMs >= 15000L && value >= 3.0 && latestDur > 30.0) {
                     lastProgressSaveMs = nowMs
-                    CloudSyncManager.get(this).recordPlaybackProgress(videoPath, value, durationState, pushImmediately = false)
+                    CloudSyncManager.get(this).recordPlaybackProgress(videoPath, value, latestDur, pushImmediately = false)
                 }
                 if (nowMs - lastTimePublishMs >= 500L) {
                     lastTimePublishMs = nowMs
                     runOnUiThread { currentTimeState = value }
                 }
             }
-            "duration" -> runOnUiThread { durationState = value }
+            "duration" -> {
+                latestDur = value
+                runOnUiThread { durationState = value }
+            }
             "demuxer-cache-duration" -> runOnUiThread { cacheDurationState = value }
             "video-params/sig-peak" -> runOnUiThread { isHdr = value > 1.0; updateBadge() }
         }
@@ -357,8 +366,19 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (latestPos >= 3.0 && latestDur > 30.0) {
+            CloudSyncManager.get(this).recordPlaybackProgress(videoPath, latestPos, latestDur, pushImmediately = true)
+        }
+    }
+
     override fun onDestroy() {
-        CloudSyncManager.get(this).recordPlaybackProgress(videoPath, currentTimeState, durationState, pushImmediately = true)
+        val finalPos = if (latestPos > 0.0) latestPos else currentTimeState
+        val finalDur = if (latestDur > 0.0) latestDur else durationState
+        if (finalPos >= 3.0 && finalDur > 30.0) {
+            CloudSyncManager.get(this).recordPlaybackProgress(videoPath, finalPos, finalDur, pushImmediately = true)
+        }
         mpv?.let {
             it.removeObserver(this)
             it.detachSurface()
@@ -374,7 +394,7 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         var isScrubbing by remember { mutableStateOf(false) }
         var scrubTime by remember { mutableDoubleStateOf(0.0) }
         var gestureHint by remember { mutableStateOf<String?>(null) }
-        var resumeToast by remember { mutableStateOf(if (initialPos > 15.0) "已从 ${formatTime(initialPos)} 继续播放" else null) }
+        var resumeToast by remember { mutableStateOf(if (initialPos >= 3.0) "已从 ${formatTime(initialPos)} 继续播放" else null) }
         var containerSize by remember { mutableStateOf(IntSize(1920, 1080)) }
 
         var showSpeedMenu by remember { mutableStateOf(false) }

@@ -837,7 +837,7 @@ private fun LibraryTabView(
 ) {
     val resumeEntries = remember(playbackProgress) {
         playbackProgress.entries
-            .filter { it.value.duration > 30.0 && it.value.position > 5.0 }
+            .filter { it.value.duration > 30.0 && it.value.position >= 3.0 }
             .sortedByDescending { it.value.updatedAt }
             .take(10)
     }

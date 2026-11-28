@@ -114,6 +114,7 @@ final class MacCloudSyncManager: ObservableObject {
     @Published private(set) var statusMessage = "未登录云同步"
     @Published private(set) var devices: [SyncDeviceInfo] = []
     @Published private(set) var progressRevision = 0
+    @Published private(set) var playbackProgress: [String: PlaybackProgressEntry] = [:]
     @Published private(set) var libraryFolders: [String] = []
 
     var onStateChanged: (() -> Void)?
@@ -126,14 +127,15 @@ final class MacCloudSyncManager: ObservableObject {
     private var encKey: SymmetricKey?
     private var localState = LocalSyncState()
     private var progressSyncTask: Task<Void, Never>?
+    private var pendingMergeSync = false
 
     private var logoutMarkerURL: URL {
         appSupportRoot.appendingPathComponent(".sync_logged_out")
     }
 
     var allPlaybackProgressSorted: [(path: String, entry: PlaybackProgressEntry)] {
-        localState.playbackProgress
-            .filter { $0.value.position > 15 && $0.value.duration > 30 }
+        playbackProgress
+            .filter { $0.value.position >= 3 && $0.value.duration > 30 }
             .sorted { $0.value.updated_at > $1.value.updated_at }
             .map { (path: $0.key, entry: $0.value) }
     }
@@ -271,6 +273,7 @@ final class MacCloudSyncManager: ObservableObject {
             updated_at: now,
             device: deviceDisplayName
         )
+        playbackProgress = localState.playbackProgress
         progressRevision += 1
         savePersistedState()
 
@@ -387,13 +390,22 @@ final class MacCloudSyncManager: ObservableObject {
 
     func syncNow(mode: MacSyncMode) async throws {
         guard isSignedIn, let encKey else { return }
-        if isSyncing { return }
+        if isSyncing {
+            pendingMergeSync = true
+            return
+        }
         isSyncing = true
         statusMessage = "正在同步云端配置…"
         onStateChanged?()
         defer {
             isSyncing = false
             onStateChanged?()
+            if pendingMergeSync {
+                pendingMergeSync = false
+                Task { [weak self] in
+                    try? await self?.syncNow(mode: .merge)
+                }
+            }
         }
 
         do {
@@ -427,6 +439,8 @@ final class MacCloudSyncManager: ObservableObject {
                 }
                 applySyncedLibrarySettings(merged.settings, fallbackTs: remote.updated_at)
                 localState.playbackProgress = merged.playback_progress
+                playbackProgress = merged.playback_progress
+                progressRevision += 1
                 localState.knownMounts = merged.storages.map(\.mount_path)
                 localState.deletedMounts = merged.deleted_mounts
                 localState.lastRevision = remote.revision
@@ -490,15 +504,20 @@ final class MacCloudSyncManager: ObservableObject {
             }
 
             var finalRevision = remote.revision
+            var finalPayload = merged
             if shouldPush {
                 let cipher = try Self.encryptPayload(merged, key: encKey)
-                finalRevision = try await pushWithRetry(baseRevision: remote.revision, ciphertext: cipher, localStorages: localStorages, localSignAll: localSignAll, adminToken: adminToken, mode: mode, encKey: encKey)
+                let pushed = try await pushWithRetry(baseRevision: remote.revision, payload: merged, ciphertext: cipher, localStorages: localStorages, localSignAll: localSignAll, adminToken: adminToken, mode: mode, encKey: encKey)
+                finalRevision = pushed.revision
+                finalPayload = pushed.payload
             }
 
-            applySyncedLibrarySettings(merged.settings, fallbackTs: now)
-            localState.playbackProgress = merged.playback_progress
-            localState.knownMounts = merged.storages.map(\.mount_path)
-            localState.deletedMounts = merged.deleted_mounts
+            applySyncedLibrarySettings(finalPayload.settings, fallbackTs: now)
+            localState.playbackProgress = finalPayload.playback_progress
+            playbackProgress = finalPayload.playback_progress
+            progressRevision += 1
+            localState.knownMounts = finalPayload.storages.map(\.mount_path)
+            localState.deletedMounts = finalPayload.deleted_mounts
             localState.lastRevision = finalRevision
             localState.lastSyncTime = now
             savePersistedState()
@@ -514,15 +533,16 @@ final class MacCloudSyncManager: ObservableObject {
 
     private func pushWithRetry(
         baseRevision: Int,
+        payload: SyncPayload,
         ciphertext: String,
         localStorages: [LocalStorageItem],
         localSignAll: String,
         adminToken: String,
         mode: MacSyncMode,
         encKey: SymmetricKey
-    ) async throws -> Int {
+    ) async throws -> (revision: Int, payload: SyncPayload) {
         let first = try await putRemoteSnapshot(baseRevision: baseRevision, ciphertext: ciphertext)
-        if let rev = first.newRevision { return rev }
+        if let rev = first.newRevision { return (rev, payload) }
         guard let conflictRemote = first.conflictLatest else {
             throw NSError(domain: "OpenListSync", code: 409, userInfo: [NSLocalizedDescriptionKey: "云端同步版本冲突。"])
         }
@@ -557,7 +577,7 @@ final class MacCloudSyncManager: ObservableObject {
         guard let rev = second.newRevision else {
             throw NSError(domain: "OpenListSync", code: 409, userInfo: [NSLocalizedDescriptionKey: "云端并发冲突，请稍后重试。"])
         }
-        return rev
+        return (rev, retriedPayload)
     }
 
     private func mergePayloads(
@@ -1049,6 +1069,8 @@ final class MacCloudSyncManager: ObservableObject {
               let decoded = try? JSONDecoder().decode(LocalSyncState.self, from: data) else { return }
         localState = decoded
         lastRevision = decoded.lastRevision
+        playbackProgress = decoded.playbackProgress
+        progressRevision += 1
         libraryFolders = decoded.libraryFolders
         if let ts = decoded.lastSyncTime {
             lastSyncDate = Date(timeIntervalSince1970: TimeInterval(ts))
@@ -1359,6 +1381,12 @@ final class MacSyncSheetController: NSObject {
 // MARK: - IINA MPV IPC Progress Tracker
 
 final class IINAProgressTracker {
+    private enum IPCQueryResult {
+        case value(Double)
+        case unavailable
+        case disconnected
+    }
+
     static func track(socketPath: String, videoPath: String) {
         DispatchQueue.global(qos: .utility).async {
             let deadline = Date().addingTimeInterval(25)
@@ -1377,27 +1405,54 @@ final class IINAProgressTracker {
             var reqId = 1
             var lastPos: Double = 0
             var lastDur: Double = 0
+            var lastLocalSaveTime: TimeInterval = 0
+            var lastCloudPushTime: TimeInterval = 0
+            var lastCloudPushPos: Double = -1
 
             while true {
-                if let pos = queryDouble(fd: fd, property: "time-pos", reqId: &reqId) {
-                    lastPos = pos
-                } else {
+                switch queryDouble(fd: fd, property: "time-pos", reqId: &reqId) {
+                case .disconnected:
                     break
-                }
-                if let dur = queryDouble(fd: fd, property: "duration", reqId: &reqId) {
-                    lastDur = dur
-                }
-                if lastDur > 30 && lastPos > 5 {
-                    let pos = lastPos
-                    let dur = lastDur
-                    Task { @MainActor in
-                        MacCloudSyncManager.shared.recordPlaybackProgress(path: videoPath, position: pos, duration: dur, pushImmediately: false)
+                case .unavailable:
+                    Thread.sleep(forTimeInterval: 1.0)
+                    continue
+                case let .value(pos):
+                    lastPos = pos
+                    switch queryDouble(fd: fd, property: "duration", reqId: &reqId) {
+                    case .disconnected:
+                        break
+                    case let .value(dur):
+                        lastDur = dur
+                    case .unavailable:
+                        break
                     }
+                    let now = Date().timeIntervalSince1970
+                    if lastDur > 30 && lastPos >= 3 {
+                        if now - lastLocalSaveTime >= 10 {
+                            lastLocalSaveTime = now
+                            let posCopy = lastPos
+                            let durCopy = lastDur
+                            Task { @MainActor in
+                                MacCloudSyncManager.shared.recordPlaybackProgress(path: videoPath, position: posCopy, duration: durCopy, pushImmediately: false)
+                            }
+                        }
+                        if now - lastCloudPushTime >= 60 && abs(lastPos - lastCloudPushPos) >= 5 {
+                            lastCloudPushTime = now
+                            lastCloudPushPos = lastPos
+                            let posCopy = lastPos
+                            let durCopy = lastDur
+                            Task { @MainActor in
+                                MacCloudSyncManager.shared.recordPlaybackProgress(path: videoPath, position: posCopy, duration: durCopy, pushImmediately: true)
+                            }
+                        }
+                    }
+                    Thread.sleep(forTimeInterval: 2.0)
+                    continue
                 }
-                Thread.sleep(forTimeInterval: 15)
+                break
             }
 
-            if lastDur > 30 && lastPos > 5 {
+            if lastDur > 30 && lastPos >= 3 {
                 let pos = lastPos
                 let dur = lastDur
                 Task { @MainActor in
@@ -1441,20 +1496,20 @@ final class IINAProgressTracker {
         return fd
     }
 
-    private static func queryDouble(fd: Int32, property: String, reqId: inout Int) -> Double? {
+    private static func queryDouble(fd: Int32, property: String, reqId: inout Int) -> IPCQueryResult {
         let currentId = reqId
         reqId += 1
         let cmd = "{\"command\":[\"get_property\",\"\(property)\"],\"request_id\":\(currentId)}\n"
         let sent = cmd.withCString { ptr -> Int in
             Darwin.send(fd, ptr, strlen(ptr), 0)
         }
-        guard sent > 0 else { return nil }
+        guard sent > 0 else { return .disconnected }
 
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 { return nil }
+            if n <= 0 { return .disconnected }
             buffer.append(chunk, count: n)
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer.subdata(in: 0..<nl)
@@ -1463,10 +1518,11 @@ final class IINAProgressTracker {
                       let rid = obj["request_id"] as? Int, rid == currentId else {
                     continue
                 }
-                if (obj["error"] as? String) == "success", let val = obj["data"] as? Double {
-                    return val
+                if (obj["error"] as? String) == "success",
+                   let num = obj["data"] as? NSNumber {
+                    return .value(num.doubleValue)
                 }
-                return nil
+                return .unavailable
             }
         }
     }

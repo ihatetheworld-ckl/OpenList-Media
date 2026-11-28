@@ -254,7 +254,7 @@ final class MPVMetalViewController: UIViewController {
         checkError(mpv_set_option_string(handle, "network-timeout", "30"))
         checkError(mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,tcp_nodelay=1"))
 
-        if item.initialPosition > 15 {
+        if item.initialPosition >= 3 {
             checkError(mpv_set_option_string(handle, "start", String(format: "%.1f", item.initialPosition)))
         }
 
@@ -383,9 +383,15 @@ final class MPVMetalViewController: UIViewController {
             mpv = nil
             mpv_terminate_destroy(handle)
         }
-        if didTearDown && finalDur > 30 && finalPos > 5 {
-            DispatchQueue.main.async {
-                self.state.onProgressUpdate?(finalPos, finalDur, true)
+        if didTearDown && finalDur > 30 && finalPos >= 3 {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.state.onProgressUpdate?(finalPos, finalDur, true)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.state.onProgressUpdate?(finalPos, finalDur, true)
+                }
             }
         }
     }
@@ -452,14 +458,21 @@ final class MPVMetalViewController: UIViewController {
         switch name {
         case "pause":
             let paused = UnsafePointer<Int32>(OpaquePointer(data)).pointee != 0
-            DispatchQueue.main.async { self.state.isPaused = paused }
+            let pos = latestPos
+            let dur = latestDuration
+            DispatchQueue.main.async {
+                self.state.isPaused = paused
+                if paused && dur > 30 && pos >= 3 {
+                    self.state.onProgressUpdate?(pos, dur, true)
+                }
+            }
         case "paused-for-cache":
             let buffering = UnsafePointer<Int32>(OpaquePointer(data)).pointee != 0
             DispatchQueue.main.async { self.state.isBuffering = buffering }
         case "time-pos":
             let pos = UnsafePointer<Double>(OpaquePointer(data)).pointee
             latestPos = pos
-            if now - lastProgressEmit >= 15.0 && pos > 5 && latestDuration > 30 {
+            if now - lastProgressEmit >= 15.0 && pos >= 3 && latestDuration > 30 {
                 lastProgressEmit = now
                 let dur = latestDuration
                 DispatchQueue.main.async {

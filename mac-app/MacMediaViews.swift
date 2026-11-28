@@ -499,6 +499,7 @@ struct MacMainMediaRootView: View {
     @State private var searchPath = NavigationPath()
     @State private var accountPath = NavigationPath()
     @State private var searchQuery = ""
+    @State private var lastForegroundSync = Date.distantPast
 
     var body: some View {
         Group {
@@ -536,6 +537,13 @@ struct MacMainMediaRootView: View {
         }
         .task {
             await startup()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard backend.isReady, sync.isSignedIn, Date().timeIntervalSince(lastForegroundSync) >= 8 else { return }
+            lastForegroundSync = Date()
+            Task {
+                await sync.syncIfSignedIn()
+            }
         }
         .alert("提示", isPresented: Binding(
             get: { store.alertMessage != nil },
