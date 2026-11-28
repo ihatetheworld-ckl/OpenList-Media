@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import UIKit
 
 struct MediaItem: Identifiable, Hashable {
     var id: String { path }
@@ -538,6 +540,288 @@ final class MediaLibraryStore: ObservableObject {
         let decoded = try JSONDecoder().decode(EmptyResp.self, from: data)
         guard decoded.code == 200 else {
             throw OpenListError(decoded.message ?? "操作失败")
+        }
+    }
+}
+
+// MARK: - Media Metadata & Poster Wall Support
+
+struct MediaCastMember: Codable, Hashable, Identifiable {
+    let id: Int
+    let name: String
+    let character: String
+    let profile_path: String
+}
+
+struct MediaMetadata: Codable, Hashable {
+    let matched: Bool
+    let tmdb_id: Int?
+    let media_type: String?
+    let title: String?
+    let original_title: String?
+    let year: String?
+    let rating: Double?
+    let runtime: Int?
+    let tagline: String?
+    let overview: String?
+    let genres: [String]?
+    let poster_path: String?
+    let backdrop_path: String?
+    let director: String?
+    let cast: [MediaCastMember]?
+    let seasons_count: Int?
+    let episodes_count: Int?
+    let is_collection: Bool?
+
+    var displayRating: String? {
+        guard let r = rating, r > 0 else { return nil }
+        return String(format: "%.1f", r)
+    }
+
+    var displayRuntime: String? {
+        if let rt = runtime, rt > 0 {
+            let h = rt / 60
+            let m = rt % 60
+            return h > 0 ? "\(h)小时\(m)分钟" : "\(m)分钟"
+        }
+        if media_type == "tv", let s = seasons_count, s > 0 {
+            if let e = episodes_count, e > 0 {
+                return "\(s)季 · \(e)集"
+            }
+            return "\(s)季"
+        }
+        return nil
+    }
+}
+
+struct MediaSearchCandidate: Codable, Hashable, Identifiable {
+    var id: String { "\(media_type)-\(tmdb_id)" }
+    let tmdb_id: Int
+    let media_type: String
+    let title: String
+    let original_title: String
+    let year: String
+    let rating: Double?
+    let overview: String
+    let poster_path: String
+    let backdrop_path: String
+}
+
+final class PosterImageCache {
+    static let shared = PosterImageCache()
+
+    private let memory = NSCache<NSString, UIImage>()
+    private let fm = FileManager.default
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        return URLSession(configuration: cfg)
+    }()
+
+    private var diskDir: URL {
+        let base = try! fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        return base.appendingPathComponent("OpenListPosters", isDirectory: true)
+    }
+
+    private init() {
+        memory.countLimit = 260
+        try? fm.createDirectory(at: diskDir, withIntermediateDirectories: true)
+    }
+
+    private func diskFileURL(for relativePath: String) -> URL {
+        let digest = SHA256.hash(data: Data(relativePath.utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined()
+        return diskDir.appendingPathComponent("\(name).img")
+    }
+
+    func load(relativePath: String, baseURL: String) async -> UIImage? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let key = trimmed as NSString
+        if let hit = memory.object(forKey: key) {
+            return hit
+        }
+        let diskURL = diskFileURL(for: trimmed)
+        if let data = try? Data(contentsOf: diskURL), let img = UIImage(data: data) {
+            memory.setObject(img, forKey: key)
+            return img
+        }
+        let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let urlStr = trimmed.hasPrefix("http") ? trimmed : "\(cleanBase)\(trimmed.hasPrefix("/") ? "" : "/")\(trimmed)"
+        guard let url = URL(string: urlStr) else { return nil }
+        do {
+            let (data, resp) = try await session.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty, let img = UIImage(data: data) else {
+                return nil
+            }
+            memory.setObject(img, forKey: key)
+            try? data.write(to: diskURL, options: .atomic)
+            return img
+        } catch {
+            return nil
+        }
+    }
+}
+
+@MainActor
+final class MediaMetadataStore: ObservableObject {
+    static let shared = MediaMetadataStore()
+
+    @Published private(set) var itemsByPath: [String: MediaMetadata] = [:]
+    @Published private(set) var isScraping = false
+
+    private let fm = FileManager.default
+    private var inFlightPaths: Set<String> = []
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 45
+        return URLSession(configuration: cfg)
+    }()
+
+    private var cacheFileURL: URL {
+        let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache.json")
+    }
+
+    private init() {
+        loadCache()
+    }
+
+    func metadata(for path: String) -> MediaMetadata? {
+        itemsByPath[CloudSyncManager.normalizeLibraryPath(path)]
+    }
+
+    func scrapeItems(_ items: [MediaItem], store: MediaLibraryStore, force: Bool = false) async {
+        let sync = CloudSyncManager.shared
+        guard sync.isSignedIn, !sync.bearerToken.isEmpty else { return }
+
+        let targets = items.filter { item in
+            let norm = CloudSyncManager.normalizeLibraryPath(item.path)
+            guard item.isDir || item.isVideo else { return false }
+            guard !inFlightPaths.contains(norm) else { return false }
+            if force { return true }
+            if let existing = itemsByPath[norm] {
+                if let ov = sync.mediaOverrides[norm], existing.tmdb_id != ov.tmdb_id {
+                    return true
+                }
+                return false
+            }
+            return true
+        }
+        guard !targets.isEmpty else { return }
+
+        isScraping = true
+        defer { isScraping = false }
+
+        let chunks = stride(from: 0, to: targets.count, by: 4).map {
+            Array(targets[$0..<min($0 + 4, targets.count)])
+        }
+        for batch in chunks {
+            await withTaskGroup(of: Void.self) { group in
+                for item in batch {
+                    let norm = CloudSyncManager.normalizeLibraryPath(item.path)
+                    inFlightPaths.insert(norm)
+                    group.addTask { [weak self] in
+                        await self?.scrapeSingle(item: item, normalizedPath: norm, store: store, force: force)
+                    }
+                }
+            }
+        }
+        saveCache()
+    }
+
+    private func scrapeSingle(item: MediaItem, normalizedPath: String, store: MediaLibraryStore, force: Bool) async {
+        defer { inFlightPaths.remove(normalizedPath) }
+        let sync = CloudSyncManager.shared
+        guard sync.isSignedIn, !sync.bearerToken.isEmpty else { return }
+
+        var childrenNames: [String] = []
+        if item.isDir {
+            if let children = try? await store.listDirectory(path: item.path, forceRefresh: false) {
+                childrenNames = children.prefix(8).map(\.name)
+            }
+        }
+
+        var body: [String: Any] = [
+            "name": item.name,
+            "children": childrenNames,
+            "force": force,
+        ]
+        if let ov = sync.mediaOverrides[normalizedPath] {
+            body["override"] = [
+                "media_type": ov.media_type,
+                "tmdb_id": ov.tmdb_id,
+            ]
+        }
+
+        do {
+            let meta: MediaMetadata = try await workerJSON(method: "POST", path: "/v1/meta/scrape", body: body)
+            itemsByPath[normalizedPath] = meta
+        } catch {}
+    }
+
+    func rematch(path: String, mediaType: String, tmdbId: Int) async throws {
+        let norm = CloudSyncManager.normalizeLibraryPath(path)
+        CloudSyncManager.shared.setMediaOverride(path: norm, mediaType: mediaType, tmdbId: tmdbId)
+        let meta: MediaMetadata = try await workerJSON(
+            method: "GET",
+            path: "/v1/meta/detail?type=\(mediaType)&id=\(tmdbId)",
+            body: nil
+        )
+        itemsByPath[norm] = meta
+        saveCache()
+    }
+
+    func searchCandidates(query: String) async throws -> [MediaSearchCandidate] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return []
+        }
+        struct Resp: Decodable { let results: [MediaSearchCandidate] }
+        let resp: Resp = try await workerJSON(method: "GET", path: "/v1/meta/search?q=\(encoded)", body: nil)
+        return resp.results
+    }
+
+    private func workerJSON<T: Decodable>(method: String, path: String, body: [String: Any]?) async throws -> T {
+        let sync = CloudSyncManager.shared
+        guard sync.isSignedIn, !sync.bearerToken.isEmpty else {
+            throw OpenListError("请先登录云同步账号")
+        }
+        let cleanBase = sync.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)\(path)") else {
+            throw OpenListError("无效请求地址")
+        }
+        var req = URLRequest(url: url, timeoutInterval: 25)
+        req.httpMethod = method
+        req.setValue("Bearer \(sync.bearerToken)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw OpenListError("刮削请求失败（HTTP \(status)）")
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func loadCache() {
+        guard let data = try? Data(contentsOf: cacheFileURL),
+              let dict = try? JSONDecoder().decode([String: MediaMetadata].self, from: data) else {
+            return
+        }
+        itemsByPath = dict
+    }
+
+    private func saveCache() {
+        let dir = cacheFileURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(itemsByPath) {
+            try? data.write(to: cacheFileURL, options: .atomic)
         }
     }
 }

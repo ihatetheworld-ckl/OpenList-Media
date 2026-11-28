@@ -13,6 +13,10 @@ struct FolderDestination: Hashable {
     let path: String
 }
 
+struct MediaDetailDestination: Hashable {
+    let item: MediaItem
+}
+
 struct MainMediaRootView: View {
     @ObservedObject var store: MediaLibraryStore
     @ObservedObject var sync: CloudSyncManager
@@ -51,6 +55,9 @@ struct MainMediaRootView: View {
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
                 Tab("文件", systemImage: "folder", value: AppTab.files) {
@@ -58,6 +65,9 @@ struct MainMediaRootView: View {
                         DirectoryBrowserView(title: "全部文件", path: "/", store: store)
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                            }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
                             }
                     }
                 }
@@ -72,6 +82,9 @@ struct MainMediaRootView: View {
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
             }
@@ -85,6 +98,9 @@ struct MainMediaRootView: View {
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
                 Tab("文件", systemImage: "folder", value: AppTab.files) {
@@ -93,6 +109,9 @@ struct MainMediaRootView: View {
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
                 Tab("搜索", systemImage: "magnifyingglass", value: AppTab.search) {
@@ -100,6 +119,9 @@ struct MainMediaRootView: View {
                         SearchTabView(store: store, query: $searchQuery)
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                            }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
                             }
                     }
                 }
@@ -117,6 +139,9 @@ struct MainMediaRootView: View {
                         .navigationDestination(for: FolderDestination.self) { dest in
                             DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                         }
+                        .navigationDestination(for: MediaDetailDestination.self) { dest in
+                            MediaDetailView(item: dest.item, store: store, sync: sync)
+                        }
                 }
                 .tabItem { Label("媒体库", systemImage: "film.stack") }
                 .tag(AppTab.library)
@@ -126,6 +151,9 @@ struct MainMediaRootView: View {
                         .navigationDestination(for: FolderDestination.self) { dest in
                             DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                         }
+                        .navigationDestination(for: MediaDetailDestination.self) { dest in
+                            MediaDetailView(item: dest.item, store: store, sync: sync)
+                        }
                 }
                 .tabItem { Label("文件", systemImage: "folder") }
                 .tag(AppTab.files)
@@ -134,6 +162,9 @@ struct MainMediaRootView: View {
                     SearchTabView(store: store, query: $searchQuery)
                         .navigationDestination(for: FolderDestination.self) { dest in
                             DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                        }
+                        .navigationDestination(for: MediaDetailDestination.self) { dest in
+                            MediaDetailView(item: dest.item, store: store, sync: sync)
                         }
                 }
                 .tabItem { Label("搜索", systemImage: "magnifyingglass") }
@@ -174,15 +205,17 @@ struct MainMediaRootView: View {
 struct LibraryTabView: View {
     @ObservedObject var store: MediaLibraryStore
     @ObservedObject var sync: CloudSyncManager
+    @ObservedObject private var metaStore = MediaMetadataStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @State private var showLibraryManager = false
+    @State private var rematchItem: MediaItem?
     @State private var selectedSectionFilter: String? = nil
 
     private var columns: [GridItem] {
         if hSizeClass == .compact {
-            return [GridItem(.adaptive(minimum: 156, maximum: 220), spacing: 14)]
+            return [GridItem(.adaptive(minimum: 112, maximum: 156), spacing: 12)]
         }
-        return [GridItem(.adaptive(minimum: 220, maximum: 290), spacing: 18)]
+        return [GridItem(.adaptive(minimum: 156, maximum: 205), spacing: 18)]
     }
 
     private var visibleSections: [LibraryFolderSection] {
@@ -283,17 +316,26 @@ struct LibraryTabView: View {
                             } else {
                                 LazyVGrid(columns: columns, spacing: 16) {
                                     ForEach(section.items) { item in
-                                        if item.isDir {
-                                            NavigationLink(value: FolderDestination(title: item.displayTitle, path: item.path)) {
-                                                MediaGridCard(item: item)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .contextMenu {
-                                                Button {
+                                        NavigationLink(value: MediaDetailDestination(item: item)) {
+                                            MediaGridCard(item: item, metadata: metaStore.metadata(for: item.path))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button {
+                                                if item.isDir {
                                                     store.playDirectoryPrimaryVideo(at: item.path)
-                                                } label: {
-                                                    Label("直接播放主影片", systemImage: "play.fill")
+                                                } else if item.isVideo {
+                                                    store.playVideo(at: item.path)
                                                 }
+                                            } label: {
+                                                Label(item.isDir ? "直接播放主影片" : "立即播放", systemImage: "play.fill")
+                                            }
+                                            Button {
+                                                rematchItem = item
+                                            } label: {
+                                                Label("修正海报匹配", systemImage: "wand.and.stars")
+                                            }
+                                            if item.isDir {
                                                 Button {
                                                     sync.toggleLibraryFolder(item.path)
                                                 } label: {
@@ -303,15 +345,6 @@ struct LibraryTabView: View {
                                                     )
                                                 }
                                             }
-                                        } else {
-                                            Button {
-                                                if item.isVideo {
-                                                    store.playVideo(at: item.path)
-                                                }
-                                            } label: {
-                                                MediaGridCard(item: item)
-                                            }
-                                            .buttonStyle(.plain)
                                         }
                                     }
                                 }
@@ -332,6 +365,20 @@ struct LibraryTabView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    Task {
+                        await metaStore.scrapeItems(store.libraryItems, store: store, force: true)
+                    }
+                } label: {
+                    if metaStore.isScraping {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "sparkles")
+                    }
+                }
+                .accessibilityLabel("重新刮削海报")
+                .disabled(metaStore.isScraping || store.libraryItems.isEmpty)
+
+                Button {
                     showLibraryManager = true
                 } label: {
                     Image(systemName: "folder.badge.gearshape")
@@ -350,6 +397,17 @@ struct LibraryTabView: View {
         }
         .sheet(isPresented: $showLibraryManager) {
             LibraryManagementSheet(store: store, sync: sync)
+        }
+        .sheet(item: $rematchItem) { target in
+            MediaRematchSheet(item: target, metaStore: metaStore)
+        }
+        .task(id: store.libraryItems.map(\.path).joined(separator: "|")) {
+            await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
+        }
+        .onChange(of: sync.mediaOverrides) { _ in
+            Task {
+                await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
+            }
         }
         .onChange(of: sync.libraryFolders) { _ in
             if let filter = selectedSectionFilter, !sync.libraryFolders.contains(filter) {
@@ -383,10 +441,12 @@ struct LibraryTabView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
                     ForEach(history, id: \.path) { item in
+                        let parentDir = (item.path as NSString).deletingLastPathComponent
+                        let meta = metaStore.metadata(for: item.path) ?? metaStore.metadata(for: parentDir)
                         Button {
                             store.playVideo(at: item.path)
                         } label: {
-                            ContinueWatchingCard(path: item.path, entry: item.entry)
+                            ContinueWatchingCard(path: item.path, entry: item.entry, metadata: meta)
                         }
                         .buttonStyle(.plain)
                     }
@@ -397,16 +457,46 @@ struct LibraryTabView: View {
     }
 }
 
+struct CachedRemoteImage<Placeholder: View>: View {
+    let relativePath: String?
+    var contentMode: ContentMode = .fill
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    @ObservedObject private var sync = CloudSyncManager.shared
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: "\(sync.serverURL)|\(relativePath ?? "")") {
+            guard let path = relativePath, !path.isEmpty else {
+                image = nil
+                return
+            }
+            image = await PosterImageCache.shared.load(relativePath: path, baseURL: sync.serverURL)
+        }
+    }
+}
+
 private struct ContinueWatchingCard: View {
     let path: String
     let entry: PlaybackProgressEntry
+    let metadata: MediaMetadata?
 
     private var fileName: String {
         (path as NSString).lastPathComponent
     }
 
     private var cleanName: String {
-        MediaItem(name: fileName, path: path, size: 0, isDir: false, modified: "", thumb: "").displayTitle
+        if let m = metadata, m.matched, let t = m.title, !t.isEmpty { return t }
+        return MediaItem(name: fileName, path: path, size: 0, isDir: false, modified: "", thumb: "").displayTitle
     }
 
     private var progressRatio: Double {
@@ -415,35 +505,58 @@ private struct ContinueWatchingCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: "play.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(Color.accentColor)
-                Spacer()
-                Text(entry.device)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        ZStack(alignment: .bottomLeading) {
+            CachedRemoteImage(relativePath: metadata?.backdrop_path ?? metadata?.poster_path, contentMode: .fill) {
+                LinearGradient(
+                    colors: [Color(red: 0.16, green: 0.22, blue: 0.36), Color(red: 0.08, green: 0.11, blue: 0.20)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
             }
+            .frame(width: 236, height: 134)
+            .clipped()
+            .overlay(
+                LinearGradient(
+                    colors: [.black.opacity(0.15), .black.opacity(0.84)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
 
-            Text(cleanName)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text(entry.device)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.45), in: Capsule())
+                }
 
-            Spacer(minLength: 0)
+                Spacer(minLength: 0)
 
-            ProgressView(value: progressRatio)
-                .tint(Color.accentColor)
+                Text(cleanName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
 
-            Text("\(formatDuration(entry.position)) / \(formatDuration(entry.duration))")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+                ProgressView(value: progressRatio)
+                    .tint(Color.accentColor)
+
+                Text("\(formatDuration(entry.position)) / \(formatDuration(entry.duration))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            .padding(12)
         }
-        .padding(14)
-        .frame(width: 224, height: 128)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(width: 236, height: 134)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func formatDuration(_ sec: Double) -> String {
@@ -457,6 +570,7 @@ private struct ContinueWatchingCard: View {
 
 private struct MediaGridCard: View {
     let item: MediaItem
+    let metadata: MediaMetadata?
 
     private var cardGradient: LinearGradient {
         let hash = abs(item.name.hashValue)
@@ -470,58 +584,512 @@ private struct MediaGridCard: View {
         return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .bottomLeading) {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(cardGradient)
-                    .frame(height: 112)
+    private var shownTitle: String {
+        if let m = metadata, m.matched, let t = m.title, !t.isEmpty {
+            return t
+        }
+        return item.displayTitle
+    }
 
-                HStack {
-                    Image(systemName: item.isDir ? "film.stack.fill" : (item.isVideo ? "play.rectangle.fill" : "doc.fill"))
-                        .font(.system(size: 28))
-                        .foregroundStyle(.white.opacity(0.92))
-                    Spacer()
-                    if item.badges.contains("4K") {
-                        Text("4K")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(.white.opacity(0.22), in: Capsule())
-                            .foregroundStyle(.white)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack {
+                CachedRemoteImage(relativePath: metadata?.poster_path, contentMode: .fill) {
+                    ZStack(alignment: .bottomLeading) {
+                        cardGradient
+                        Image(systemName: item.isDir ? "film.stack.fill" : (item.isVideo ? "play.rectangle.fill" : "doc.fill"))
+                            .font(.system(size: 28))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(12)
                     }
                 }
-                .padding(12)
-            }
 
-            Text(item.displayTitle)
+                VStack {
+                    HStack(spacing: 6) {
+                        if let rating = metadata?.displayRating {
+                            HStack(spacing: 3) {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.yellow)
+                                Text(rating)
+                                    .font(.caption2.bold())
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.62), in: Capsule())
+                            .foregroundStyle(.white)
+                        }
+                        Spacer()
+                        if let topTag = item.badges.first(where: { $0 == "4K" || $0 == "HDR" || $0 == "DV" }) {
+                            Text(topTag)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.62), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(7)
+            }
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+
+            Text(shownTitle)
                 .font(.subheadline.weight(.semibold))
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
+                .lineLimit(1)
                 .foregroundStyle(.primary)
 
-            if !item.badges.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(item.badges, id: \.self) { badge in
-                            Text(badge)
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                .foregroundStyle(Color.accentColor)
+            HStack(spacing: 5) {
+                if let y = metadata?.year, metadata?.matched == true, !y.isEmpty {
+                    Text(y)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                if let g = metadata?.genres?.first, metadata?.matched == true {
+                    Text("· \(g)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let b = item.badges.first {
+                    Text(b)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct MediaDetailView: View {
+    let item: MediaItem
+    @ObservedObject var store: MediaLibraryStore
+    @ObservedObject var sync: CloudSyncManager
+    @ObservedObject private var metaStore = MediaMetadataStore.shared
+
+    @State private var childItems: [MediaItem] = []
+    @State private var isLoadingChildren = false
+    @State private var showRematchSheet = false
+
+    private var meta: MediaMetadata? {
+        metaStore.metadata(for: item.path)
+    }
+
+    private var playableVideos: [MediaItem] {
+        if item.isVideo { return [item] }
+        return childItems.filter(\.isVideo)
+    }
+
+    private var primaryPlayable: MediaItem? {
+        if item.isVideo { return item }
+        return playableVideos.sorted { $0.size > $1.size }.first
+    }
+
+    private var savedResumeEntry: PlaybackProgressEntry? {
+        guard let primary = primaryPlayable,
+              let saved = sync.savedProgress(for: primary.path),
+              saved.position >= 3,
+              (saved.duration <= 0 || saved.position < saved.duration - 30) else {
+            return nil
+        }
+        return saved
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                ZStack(alignment: .bottomLeading) {
+                    CachedRemoteImage(relativePath: meta?.backdrop_path ?? meta?.poster_path, contentMode: .fill) {
+                        LinearGradient(
+                            colors: [Color(red: 0.14, green: 0.22, blue: 0.36), Color(red: 0.08, green: 0.10, blue: 0.18)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
+                    .frame(height: 270)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .overlay(
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.45), Color(.systemGroupedBackground)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    HStack(alignment: .bottom, spacing: 14) {
+                        CachedRemoteImage(relativePath: meta?.poster_path, contentMode: .fill) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color(.secondarySystemGroupedBackground))
+                                Image(systemName: item.isDir ? "film.stack.fill" : "play.rectangle.fill")
+                                    .font(.title)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 102, height: 152)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(meta?.matched == true ? (meta?.title ?? item.displayTitle) : item.displayTitle)
+                                .font(.title2.bold())
+                                .lineLimit(2)
+
+                            if let orig = meta?.original_title, !orig.isEmpty, orig != meta?.title {
+                                Text(orig)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            HStack(spacing: 8) {
+                                if let r = meta?.displayRating {
+                                    Label(r, systemImage: "star.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                }
+                                if let y = meta?.year, !y.isEmpty {
+                                    Text(y).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if let rt = meta?.displayRuntime {
+                                    Text(rt).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+
+                            if let dir = meta?.director, !dir.isEmpty {
+                                Text("导演：\(dir)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+                }
+
+                VStack(alignment: .leading, spacing: 18) {
+                    if let genres = meta?.genres, !genres.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(genres.prefix(5), id: \.self) { g in
+                                    Text(g)
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        if let primary = primaryPlayable {
+                            Button {
+                                store.playVideo(at: primary.path)
+                            } label: {
+                                if let resume = savedResumeEntry {
+                                    Label("继续观看 \(formatSeconds(resume.position))", systemImage: "play.fill")
+                                        .frame(maxWidth: .infinity)
+                                } else {
+                                    Label("立即播放", systemImage: "play.fill")
+                                        .frame(maxWidth: .infinity)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                        } else if item.isDir {
+                            Button {
+                                store.playDirectoryPrimaryVideo(at: item.path)
+                            } label: {
+                                Label("播放主影片", systemImage: "play.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                        }
+
+                        Button {
+                            showRematchSheet = true
+                        } label: {
+                            Label("修正匹配", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
+
+                    if let overview = meta?.overview, !overview.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("剧情简介")
+                                .font(.headline)
+                            Text(overview)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let cast = meta?.cast, !cast.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("演职员表")
+                                .font(.headline)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(alignment: .top, spacing: 12) {
+                                    ForEach(cast) { person in
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            CachedRemoteImage(relativePath: person.profile_path, contentMode: .fill) {
+                                                ZStack {
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .fill(Color(.secondarySystemGroupedBackground))
+                                                    Image(systemName: "person.fill")
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .frame(width: 74, height: 96)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                            Text(person.name)
+                                                .font(.caption.weight(.semibold))
+                                                .lineLimit(1)
+                                            if !person.character.isEmpty {
+                                                Text(person.character)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(width: 74, alignment: .leading)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if item.isDir {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("片源内容 (\(childItems.count))")
+                                    .font(.headline)
+                                if isLoadingChildren {
+                                    ProgressView()
+                                }
+                            }
+                            ForEach(childItems) { child in
+                                if child.isDir {
+                                    NavigationLink(value: MediaDetailDestination(item: child)) {
+                                        detailChildRow(child)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Button {
+                                        if child.isVideo {
+                                            store.playVideo(at: child.path)
+                                        }
+                                    } label: {
+                                        detailChildRow(child)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                         }
                     }
                 }
+                .padding(.horizontal)
+                .padding(.bottom, 28)
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle(meta?.matched == true ? (meta?.title ?? item.displayTitle) : item.displayTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if item.isDir {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        sync.toggleLibraryFolder(item.path)
+                    } label: {
+                        Image(systemName: sync.isInLibrary(item.path) ? "star.fill" : "star")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showRematchSheet) {
+            MediaRematchSheet(item: item, metaStore: metaStore)
+        }
+        .task(id: item.path) {
+            await metaStore.scrapeItems([item], store: store, force: false)
+            if item.isDir {
+                isLoadingChildren = true
+                if let entries = try? await store.listDirectory(path: item.path, forceRefresh: false) {
+                    childItems = store.sortMediaItems(entries)
+                    await metaStore.scrapeItems(childItems, store: store, force: false)
+                }
+                isLoadingChildren = false
+            }
+        }
+    }
+
+    private func detailChildRow(_ child: MediaItem) -> some View {
+        let childMeta = metaStore.metadata(for: child.path)
+        let prog = sync.savedProgress(for: child.path)
+        return HStack(spacing: 12) {
+            if let poster = childMeta?.poster_path, !poster.isEmpty {
+                CachedRemoteImage(relativePath: poster, contentMode: .fill) { Color.clear }
+                    .frame(width: 40, height: 58)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             } else {
-                Text(item.isDir ? "文件夹" : item.formattedSize)
-                    .font(.caption)
+                Image(systemName: child.isDir ? "folder.fill" : (child.isVideo ? "play.circle.fill" : "doc.text.fill"))
+                    .font(.title3)
+                    .foregroundStyle(child.isVideo ? Color.accentColor : Color.secondary)
+                    .frame(width: 32)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(childMeta?.matched == true ? (childMeta?.title ?? child.displayTitle) : child.displayTitle)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Text(child.name)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let prog, prog.position >= 3, prog.duration > 0 {
+                    Text("已看 \(formatSeconds(prog.position))")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            Spacer()
+            if !child.isDir && child.size > 0 {
+                Text(child.formattedSize)
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func formatSeconds(_ sec: Double) -> String {
+        let total = max(0, Int(sec))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    }
+}
+
+struct MediaRematchSheet: View {
+    let item: MediaItem
+    @ObservedObject var metaStore: MediaMetadataStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var query = ""
+    @State private var results: [MediaSearchCandidate] = []
+    @State private var isSearching = false
+    @State private var isApplying = false
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    TextField("输入片名搜索 TMDB", text: $query)
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.search)
+                        .onSubmit { Task { await runSearch() } }
+                    Button("搜索") {
+                        Task { await runSearch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isSearching || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.horizontal)
+
+                if let errorText {
+                    Text(errorText).font(.caption).foregroundStyle(.red).padding(.horizontal)
+                }
+
+                if isSearching || isApplying {
+                    Spacer()
+                    ProgressView(isApplying ? "正在同步匹配结果…" : "正在搜索 TMDB…")
+                    Spacer()
+                } else {
+                    List(results) { cand in
+                        Button {
+                            apply(cand)
+                        } label: {
+                            HStack(spacing: 12) {
+                                CachedRemoteImage(relativePath: cand.poster_path, contentMode: .fill) {
+                                    RoundedRectangle(cornerRadius: 6).fill(Color(.secondarySystemGroupedBackground))
+                                }
+                                .frame(width: 48, height: 70)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(cand.title).font(.subheadline.weight(.semibold))
+                                        if !cand.year.isEmpty {
+                                            Text("(\(cand.year))").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Text(cand.media_type == "tv" ? "剧集" : "电影")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    if !cand.overview.isEmpty {
+                                        Text(cand.overview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("修正影片匹配")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .onAppear {
+            query = item.displayTitle
+            Task { await runSearch() }
+        }
+    }
+
+    private func runSearch() async {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        isSearching = true
+        errorText = nil
+        defer { isSearching = false }
+        do {
+            results = try await metaStore.searchCandidates(query: q)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func apply(_ cand: MediaSearchCandidate) {
+        isApplying = true
+        errorText = nil
+        Task {
+            do {
+                try await metaStore.rematch(path: item.path, mediaType: cand.media_type, tmdbId: cand.tmdb_id)
+                dismiss()
+            } catch {
+                errorText = error.localizedDescription
+                isApplying = false
+            }
+        }
     }
 }
 

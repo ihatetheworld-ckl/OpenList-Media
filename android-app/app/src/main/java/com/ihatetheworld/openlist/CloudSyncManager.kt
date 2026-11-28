@@ -40,6 +40,11 @@ data class SyncDeviceInfo(
     val isCurrent: Boolean
 )
 
+data class MediaOverride(
+    val mediaType: String,
+    val tmdbId: Int
+)
+
 data class SyncUiState(
     val isSignedIn: Boolean = false,
     val email: String = "",
@@ -51,7 +56,8 @@ data class SyncUiState(
     val errorMessage: String? = null,
     val devices: List<SyncDeviceInfo> = emptyList(),
     val playbackProgress: Map<String, PlaybackProgressEntry> = emptyMap(),
-    val libraryFolders: List<String> = emptyList()
+    val libraryFolders: List<String> = emptyList(),
+    val mediaOverrides: Map<String, MediaOverride> = emptyMap()
 )
 
 data class SyncStorageRecord(
@@ -225,6 +231,10 @@ class CloudSyncManager private constructor(private val appContext: Context) {
     private var playbackProgress: MutableMap<String, PlaybackProgressEntry> = mutableMapOf()
     private var libraryFolders: MutableList<String> = mutableListOf()
     private var libraryFoldersUpdatedAt: Long = 0L
+    private var mediaOverrides: MutableMap<String, MediaOverride> = mutableMapOf()
+    private var mediaOverridesUpdatedAt: Long = 0L
+
+    fun bearerToken(): String = token
 
     private val stateFile: File get() = File(OpenListServerManager.get(appContext).rootDir, "sync_state.json")
     private val logoutMarkerFile: File get() = File(OpenListServerManager.get(appContext).rootDir, ".sync_logged_out")
@@ -401,10 +411,16 @@ class CloudSyncManager private constructor(private val appContext: Context) {
     }
 
     private fun applySyncedLibrarySettings(settings: Map<String, String>, fallbackTs: Long) {
-        val decoded = decodeLibraryFoldersJson(settings["library_folders"]) ?: return
-        val ts = settings["library_folders_ts"]?.toLongOrNull() ?: fallbackTs
-        libraryFolders = decoded.toMutableList()
-        libraryFoldersUpdatedAt = maxOf(libraryFoldersUpdatedAt, ts)
+        decodeLibraryFoldersJson(settings["library_folders"])?.let { decoded ->
+            val ts = settings["library_folders_ts"]?.toLongOrNull() ?: fallbackTs
+            libraryFolders = decoded.toMutableList()
+            libraryFoldersUpdatedAt = maxOf(libraryFoldersUpdatedAt, ts)
+        }
+        decodeMediaOverridesJson(settings["media_overrides"])?.let { decodedOv ->
+            val ts = settings["media_overrides_ts"]?.toLongOrNull() ?: fallbackTs
+            mediaOverrides = decodedOv.toMutableMap()
+            mediaOverridesUpdatedAt = maxOf(mediaOverridesUpdatedAt, ts)
+        }
     }
 
     private fun injectLocalLibrarySettings(settings: MutableMap<String, String>) {
@@ -412,6 +428,42 @@ class CloudSyncManager private constructor(private val appContext: Context) {
             settings["library_folders"] = JSONArray(libraryFolders).toString()
             settings["library_folders_ts"] = libraryFoldersUpdatedAt.toString()
         }
+        if (mediaOverridesUpdatedAt > 0L || mediaOverrides.isNotEmpty()) {
+            settings["media_overrides"] = encodeMediaOverridesJson(mediaOverrides)
+            settings["media_overrides_ts"] = mediaOverridesUpdatedAt.toString()
+        }
+    }
+
+    fun setMediaOverride(path: String, mediaType: String, tmdbId: Int) {
+        val norm = normalizeLibraryPath(path)
+        mediaOverrides[norm] = MediaOverride(mediaType, tmdbId)
+        mediaOverridesUpdatedAt = System.currentTimeMillis() / 1000L
+        _state.value = _state.value.copy(mediaOverrides = mediaOverrides.toMap())
+        savePersistedState(_state.value.lastRevision, _state.value.lastSyncTimeSec)
+        syncIfSignedInAsync()
+    }
+
+    private fun encodeMediaOverridesJson(map: Map<String, MediaOverride>): String {
+        val obj = JSONObject()
+        map.forEach { (k, v) ->
+            obj.put(k, JSONObject().put("media_type", v.mediaType).put("tmdb_id", v.tmdbId))
+        }
+        return obj.toString()
+    }
+
+    private fun decodeMediaOverridesJson(raw: String?): Map<String, MediaOverride>? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val res = LinkedHashMap<String, MediaOverride>()
+            obj.keys().forEach { k ->
+                val item = obj.optJSONObject(k) ?: return@forEach
+                val t = if (item.optString("media_type") == "tv") "tv" else "movie"
+                val id = item.optInt("tmdb_id", 0)
+                if (id > 0) res[normalizeLibraryPath(k)] = MediaOverride(t, id)
+            }
+            res
+        }.getOrNull()
     }
 
     suspend fun syncNow(mode: SyncMode) = withContext(Dispatchers.IO) {
@@ -528,7 +580,8 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                     lastSyncTimeSec = now,
                     statusMessage = "已同步 (#$finalRev)",
                     playbackProgress = playbackProgress.toMap(),
-                    libraryFolders = libraryFolders.toList()
+                    libraryFolders = libraryFolders.toList(),
+                    mediaOverrides = mediaOverrides.toMap()
                 )
             } catch (e: Throwable) {
                 _state.value = _state.value.copy(
@@ -650,6 +703,17 @@ class CloudSyncManager private constructor(private val appContext: Context) {
         } else if (!mergedSettings.containsKey("library_folders") && libraryFolders.isNotEmpty()) {
             mergedSettings["library_folders"] = JSONArray(libraryFolders).toString()
             mergedSettings["library_folders_ts"] = libraryFoldersUpdatedAt.toString()
+        }
+        val remoteOvTs = remote.settings["media_overrides_ts"]?.toLongOrNull() ?: 0L
+        if (mediaOverridesUpdatedAt > remoteOvTs) {
+            mergedSettings["media_overrides"] = encodeMediaOverridesJson(mediaOverrides)
+            mergedSettings["media_overrides_ts"] = mediaOverridesUpdatedAt.toString()
+        } else if (remoteOvTs > mediaOverridesUpdatedAt && remote.settings.containsKey("media_overrides")) {
+            mergedSettings["media_overrides"] = remote.settings["media_overrides"] ?: "{}"
+            mergedSettings["media_overrides_ts"] = remoteOvTs.toString()
+        } else if (!mergedSettings.containsKey("media_overrides") && mediaOverrides.isNotEmpty()) {
+            mergedSettings["media_overrides"] = encodeMediaOverridesJson(mediaOverrides)
+            mergedSettings["media_overrides_ts"] = mediaOverridesUpdatedAt.toString()
         }
 
         val mergedProgress = localProgress.toMutableMap()
@@ -866,11 +930,14 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                 mutableListOf()
             }
             libraryFoldersUpdatedAt = o.optLong("library_folders_ts", 0L)
+            mediaOverrides = (decodeMediaOverridesJson(o.optString("media_overrides", "")) ?: emptyMap()).toMutableMap()
+            mediaOverridesUpdatedAt = o.optLong("media_overrides_ts", 0L)
             _state.value = _state.value.copy(
                 lastRevision = rev,
                 lastSyncTimeSec = syncTs,
                 playbackProgress = playbackProgress.toMap(),
-                libraryFolders = libraryFolders.toList()
+                libraryFolders = libraryFolders.toList(),
+                mediaOverrides = mediaOverrides.toMap()
             )
         }
     }
@@ -886,6 +953,8 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                 put("playback_progress", JSONObject().apply { playbackProgress.forEach { (k, v) -> put(k, v.toJson()) } })
                 put("library_folders", JSONArray(libraryFolders))
                 put("library_folders_ts", libraryFoldersUpdatedAt)
+                put("media_overrides", encodeMediaOverridesJson(mediaOverrides))
+                put("media_overrides_ts", mediaOverridesUpdatedAt)
             }
             stateFile.writeText(o.toString())
         }

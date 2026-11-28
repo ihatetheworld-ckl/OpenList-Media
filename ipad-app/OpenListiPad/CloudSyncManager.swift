@@ -43,6 +43,11 @@ struct PlaybackProgressEntry: Codable, Equatable {
     var device: String
 }
 
+struct MediaOverride: Codable, Equatable {
+    var media_type: String
+    var tmdb_id: Int
+}
+
 struct SyncPayload: Codable {
     var schema_version: Int
     var updated_at: Int
@@ -83,6 +88,8 @@ private struct LocalSyncState: Codable {
     var lastSyncTime: Int?
     var libraryFolders: [String] = []
     var libraryFoldersUpdatedAt: Int = 0
+    var mediaOverrides: [String: MediaOverride] = [:]
+    var mediaOverridesUpdatedAt: Int = 0
 
     init() {}
 
@@ -95,6 +102,8 @@ private struct LocalSyncState: Codable {
         lastSyncTime = try c.decodeIfPresent(Int.self, forKey: .lastSyncTime)
         libraryFolders = try c.decodeIfPresent([String].self, forKey: .libraryFolders) ?? []
         libraryFoldersUpdatedAt = try c.decodeIfPresent(Int.self, forKey: .libraryFoldersUpdatedAt) ?? 0
+        mediaOverrides = try c.decodeIfPresent([String: MediaOverride].self, forKey: .mediaOverrides) ?? [:]
+        mediaOverridesUpdatedAt = try c.decodeIfPresent(Int.self, forKey: .mediaOverridesUpdatedAt) ?? 0
     }
 }
 
@@ -114,6 +123,9 @@ final class CloudSyncManager: ObservableObject {
     @Published private(set) var devices: [SyncDeviceInfo] = []
     @Published private(set) var playbackProgress: [String: PlaybackProgressEntry] = [:]
     @Published private(set) var libraryFolders: [String] = []
+    @Published private(set) var mediaOverrides: [String: MediaOverride] = [:]
+
+    var bearerToken: String { token }
 
     private let fm = FileManager.default
     private let keychainService = "org.oplist.sync.account"
@@ -348,6 +360,12 @@ final class CloudSyncManager: ObservableObject {
             localState.libraryFoldersUpdatedAt = max(localState.libraryFoldersUpdatedAt, ts)
             libraryFolders = decoded
         }
+        if let decodedOverrides = Self.decodeMediaOverridesJSON(settings["media_overrides"]) {
+            let ts = Int(settings["media_overrides_ts"] ?? "") ?? fallbackTs
+            localState.mediaOverrides = decodedOverrides
+            localState.mediaOverridesUpdatedAt = max(localState.mediaOverridesUpdatedAt, ts)
+            mediaOverrides = decodedOverrides
+        }
     }
 
     private func injectLocalLibrarySettings(into settings: inout [String: String]) {
@@ -355,6 +373,46 @@ final class CloudSyncManager: ObservableObject {
             settings["library_folders"] = Self.encodeLibraryFoldersJSON(localState.libraryFolders)
             settings["library_folders_ts"] = "\(localState.libraryFoldersUpdatedAt)"
         }
+        if localState.mediaOverridesUpdatedAt > 0 || !localState.mediaOverrides.isEmpty {
+            settings["media_overrides"] = Self.encodeMediaOverridesJSON(localState.mediaOverrides)
+            settings["media_overrides_ts"] = "\(localState.mediaOverridesUpdatedAt)"
+        }
+    }
+
+    func setMediaOverride(path: String, mediaType: String, tmdbId: Int) {
+        let norm = Self.normalizeLibraryPath(path)
+        localState.mediaOverrides[norm] = MediaOverride(media_type: mediaType, tmdb_id: tmdbId)
+        localState.mediaOverridesUpdatedAt = Int(Date().timeIntervalSince1970)
+        mediaOverrides = localState.mediaOverrides
+        savePersistedState()
+        if isSignedIn {
+            Task { [weak self] in await self?.syncIfSignedIn() }
+        }
+    }
+
+    func clearMediaOverride(path: String) {
+        let norm = Self.normalizeLibraryPath(path)
+        guard localState.mediaOverrides.removeValue(forKey: norm) != nil else { return }
+        localState.mediaOverridesUpdatedAt = Int(Date().timeIntervalSince1970)
+        mediaOverrides = localState.mediaOverrides
+        savePersistedState()
+        if isSignedIn {
+            Task { [weak self] in await self?.syncIfSignedIn() }
+        }
+    }
+
+    private static func encodeMediaOverridesJSON(_ map: [String: MediaOverride]) -> String {
+        guard let data = try? JSONEncoder().encode(map),
+              let str = String(data: data, encoding: .utf8) else { return "{}" }
+        return str
+    }
+
+    private static func decodeMediaOverridesJSON(_ raw: String?) -> [String: MediaOverride]? {
+        guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
+              let dict = try? JSONDecoder().decode([String: MediaOverride].self, from: data) else {
+            return nil
+        }
+        return dict
     }
 
     // MARK: - Playback Progress
@@ -673,6 +731,17 @@ final class CloudSyncManager: ObservableObject {
         } else if mergedSettings["library_folders"] == nil && !localState.libraryFolders.isEmpty {
             mergedSettings["library_folders"] = Self.encodeLibraryFoldersJSON(localState.libraryFolders)
             mergedSettings["library_folders_ts"] = "\(localState.libraryFoldersUpdatedAt)"
+        }
+        let remoteOverrideTs = Int(remote.settings["media_overrides_ts"] ?? "") ?? 0
+        if localState.mediaOverridesUpdatedAt > remoteOverrideTs {
+            mergedSettings["media_overrides"] = Self.encodeMediaOverridesJSON(localState.mediaOverrides)
+            mergedSettings["media_overrides_ts"] = "\(localState.mediaOverridesUpdatedAt)"
+        } else if remoteOverrideTs > localState.mediaOverridesUpdatedAt, let remoteOv = remote.settings["media_overrides"] {
+            mergedSettings["media_overrides"] = remoteOv
+            mergedSettings["media_overrides_ts"] = "\(remoteOverrideTs)"
+        } else if mergedSettings["media_overrides"] == nil && !localState.mediaOverrides.isEmpty {
+            mergedSettings["media_overrides"] = Self.encodeMediaOverridesJSON(localState.mediaOverrides)
+            mergedSettings["media_overrides_ts"] = "\(localState.mediaOverridesUpdatedAt)"
         }
 
         // Merge playback progress keeping newer updated_at
@@ -1088,6 +1157,7 @@ final class CloudSyncManager: ObservableObject {
         lastRevision = decoded.lastRevision
         playbackProgress = decoded.playbackProgress
         libraryFolders = decoded.libraryFolders
+        mediaOverrides = decoded.mediaOverrides
         if let ts = decoded.lastSyncTime {
             lastSyncDate = Date(timeIntervalSince1970: TimeInterval(ts))
         }

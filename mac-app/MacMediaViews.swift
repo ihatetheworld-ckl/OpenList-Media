@@ -574,6 +574,9 @@ struct MacMainMediaRootView: View {
                             .navigationDestination(for: MacFolderDestination.self) { dest in
                                 MacDirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MacDetailDestination.self) { dest in
+                                MacMediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
                 Tab("文件", systemImage: "folder", value: MacTab.files) {
@@ -581,6 +584,9 @@ struct MacMainMediaRootView: View {
                         MacDirectoryBrowserView(title: "全部文件", path: "/", store: store)
                             .navigationDestination(for: MacFolderDestination.self) { dest in
                                 MacDirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                            }
+                            .navigationDestination(for: MacDetailDestination.self) { dest in
+                                MacMediaDetailView(item: dest.item, store: store, sync: sync)
                             }
                     }
                 }
@@ -595,6 +601,9 @@ struct MacMainMediaRootView: View {
                             .navigationDestination(for: MacFolderDestination.self) { dest in
                                 MacDirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MacDetailDestination.self) { dest in
+                                MacMediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
             }
@@ -607,6 +616,9 @@ struct MacMainMediaRootView: View {
                             .navigationDestination(for: MacFolderDestination.self) { dest in
                                 MacDirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MacDetailDestination.self) { dest in
+                                MacMediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
                 Tab("文件", systemImage: "folder", value: MacTab.files) {
@@ -615,6 +627,9 @@ struct MacMainMediaRootView: View {
                             .navigationDestination(for: MacFolderDestination.self) { dest in
                                 MacDirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
+                            .navigationDestination(for: MacDetailDestination.self) { dest in
+                                MacMediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
                     }
                 }
                 Tab("搜索", systemImage: "magnifyingglass", value: MacTab.search) {
@@ -622,6 +637,9 @@ struct MacMainMediaRootView: View {
                         MacSearchTabView(store: store, query: $searchQuery)
                             .navigationDestination(for: MacFolderDestination.self) { dest in
                                 MacDirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                            }
+                            .navigationDestination(for: MacDetailDestination.self) { dest in
+                                MacMediaDetailView(item: dest.item, store: store, sync: sync)
                             }
                     }
                 }
@@ -659,11 +677,13 @@ struct MacMainMediaRootView: View {
 struct MacLibraryTabView: View {
     @ObservedObject var store: MacMediaLibraryStore
     @ObservedObject var sync: MacCloudSyncManager
+    @ObservedObject private var metaStore = MacMediaMetadataStore.shared
 
     @State private var showLibraryManager = false
+    @State private var rematchItem: MacMediaItem?
     @State private var selectedSectionFilter: String? = nil
 
-    private let columns = [GridItem(.adaptive(minimum: 210, maximum: 280), spacing: 18)]
+    private let columns = [GridItem(.adaptive(minimum: 155, maximum: 195), spacing: 18)]
 
     private var visibleSections: [MacLibraryFolderSection] {
         guard let filter = selectedSectionFilter else { return store.librarySections }
@@ -684,10 +704,12 @@ struct MacLibraryTabView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 14) {
                                 ForEach(history, id: \.path) { item in
+                                    let parentDir = (item.path as NSString).deletingLastPathComponent
+                                    let meta = metaStore.metadata(for: item.path) ?? metaStore.metadata(for: parentDir)
                                     Button {
                                         store.playVideo(at: item.path)
                                     } label: {
-                                        MacContinueCard(path: item.path, entry: item.entry)
+                                        MacContinueCard(path: item.path, entry: item.entry, metadata: meta)
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -765,28 +787,25 @@ struct MacLibraryTabView: View {
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 24)
                             } else {
-                                LazyVGrid(columns: columns, spacing: 18) {
+                                LazyVGrid(columns: columns, spacing: 20) {
                                     ForEach(section.items) { item in
-                                        if item.isDir {
-                                            NavigationLink(value: MacFolderDestination(title: item.displayTitle, path: item.path)) {
-                                                MacMediaCard(item: item)
+                                        NavigationLink(value: MacDetailDestination(item: item)) {
+                                            MacMediaCard(item: item, metadata: metaStore.metadata(for: item.path))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button(item.isDir ? "在 IINA 中播放主影片" : "在 IINA 中播放") {
+                                                if item.isDir { store.playDirectoryPrimaryVideo(at: item.path) }
+                                                else { store.playVideo(at: item.path) }
                                             }
-                                            .buttonStyle(.plain)
-                                            .contextMenu {
-                                                Button("在 IINA 中播放主影片") {
-                                                    store.playDirectoryPrimaryVideo(at: item.path)
-                                                }
+                                            Button("修正海报匹配") {
+                                                rematchItem = item
+                                            }
+                                            if item.isDir {
                                                 Button(sync.isInLibrary(item.path) ? "移出媒体库" : "加入媒体库") {
                                                     sync.toggleLibraryFolder(item.path)
                                                 }
                                             }
-                                        } else {
-                                            Button {
-                                                if item.isVideo { store.playVideo(at: item.path) }
-                                            } label: {
-                                                MacMediaCard(item: item)
-                                            }
-                                            .buttonStyle(.plain)
                                         }
                                     }
                                 }
@@ -801,6 +820,14 @@ struct MacLibraryTabView: View {
         .navigationTitle("媒体库")
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
+                Button {
+                    Task {
+                        await metaStore.scrapeItems(store.libraryItems, store: store, force: true)
+                    }
+                } label: {
+                    Label(metaStore.isScraping ? "正在刮削…" : "重新刮削海报", systemImage: "sparkles")
+                }
+                .disabled(metaStore.isScraping || store.libraryItems.isEmpty)
                 Button {
                     showLibraryManager = true
                 } label: {
@@ -818,6 +845,17 @@ struct MacLibraryTabView: View {
         }
         .sheet(isPresented: $showLibraryManager) {
             MacLibraryManagementSheet(store: store, sync: sync)
+        }
+        .sheet(item: $rematchItem) { target in
+            MacRematchSheet(item: target, metaStore: metaStore)
+        }
+        .task(id: store.libraryItems.map(\.path).joined(separator: "|")) {
+            await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
+        }
+        .onChange(of: sync.mediaOverrides) { _, _ in
+            Task {
+                await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
+            }
         }
         .onChange(of: sync.libraryFolders) { _, newValue in
             if let filter = selectedSectionFilter, !newValue.contains(filter) {
@@ -843,35 +881,61 @@ struct MacLibraryTabView: View {
 private struct MacContinueCard: View {
     let path: String
     let entry: PlaybackProgressEntry
+    let metadata: MediaMetadata?
 
     private var cleanName: String {
+        if let t = metadata?.title, metadata?.matched == true, !t.isEmpty { return t }
         let fileName = (path as NSString).lastPathComponent
         return MacMediaItem(name: fileName, path: path, size: 0, isDir: false, modified: "").displayTitle
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: "play.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(Color.accentColor)
-                Spacer()
-                Text(entry.device)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        ZStack(alignment: .bottomLeading) {
+            MacRemoteImage(relativePath: metadata?.backdrop_path ?? metadata?.poster_path, contentMode: .fill) {
+                LinearGradient(
+                    colors: [Color(red: 0.16, green: 0.22, blue: 0.36), Color(red: 0.08, green: 0.11, blue: 0.20)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
             }
-            Text(cleanName)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(2)
-            Spacer(minLength: 0)
-            ProgressView(value: entry.duration > 0 ? min(max(entry.position / entry.duration, 0), 1) : 0)
-            Text("\(fmt(entry.position)) / \(fmt(entry.duration))")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+            .frame(width: 248, height: 138)
+            .clipped()
+            .overlay(
+                LinearGradient(
+                    colors: [.black.opacity(0.15), .black.opacity(0.82)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text(entry.device)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.82))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.45), in: Capsule())
+                }
+                Spacer(minLength: 0)
+                Text(cleanName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                ProgressView(value: entry.duration > 0 ? min(max(entry.position / entry.duration, 0), 1) : 0)
+                    .tint(.accentColor)
+                Text("\(fmt(entry.position)) / \(fmt(entry.duration))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            .padding(12)
         }
-        .padding(14)
-        .frame(width: 230, height: 126)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(width: 248, height: 138)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func fmt(_ sec: Double) -> String {
@@ -885,6 +949,7 @@ private struct MacContinueCard: View {
 
 private struct MacMediaCard: View {
     let item: MacMediaItem
+    let metadata: MediaMetadata?
 
     private var gradient: LinearGradient {
         let palettes: [[Color]] = [
@@ -896,38 +961,77 @@ private struct MacMediaCard: View {
         return LinearGradient(colors: palettes[abs(item.name.hashValue) % palettes.count], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .bottomLeading) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(gradient)
-                    .frame(height: 112)
+    private var shownTitle: String {
+        if let m = metadata, m.matched, let t = m.title, !t.isEmpty {
+            return t
+        }
+        return item.displayTitle
+    }
 
-                HStack {
-                    Image(systemName: item.isDir ? "film.stack.fill" : (item.isVideo ? "play.rectangle.fill" : "doc.fill"))
-                        .font(.system(size: 26))
-                        .foregroundStyle(.white.opacity(0.92))
-                    Spacer()
-                    if item.badges.contains("4K") {
-                        Text("4K")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(.white.opacity(0.22), in: Capsule())
-                            .foregroundStyle(.white)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                MacRemoteImage(relativePath: metadata?.poster_path, contentMode: .fill) {
+                    ZStack(alignment: .bottomLeading) {
+                        gradient
+                        Image(systemName: item.isDir ? "film.stack.fill" : (item.isVideo ? "play.rectangle.fill" : "doc.fill"))
+                            .font(.system(size: 30))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(14)
                     }
                 }
-                .padding(12)
-            }
 
-            Text(item.displayTitle)
+                VStack {
+                    HStack(spacing: 6) {
+                        if let rating = metadata?.displayRating {
+                            HStack(spacing: 3) {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.yellow)
+                                Text(rating)
+                                    .font(.caption2.bold())
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.62), in: Capsule())
+                            .foregroundStyle(.white)
+                        }
+                        Spacer()
+                        if let topTag = item.badges.first(where: { $0 == "4K" || $0 == "HDR" || $0 == "DV" }) {
+                            Text(topTag)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.62), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(8)
+            }
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
+
+            Text(shownTitle)
                 .font(.subheadline.weight(.semibold))
-                .lineLimit(2)
+                .lineLimit(1)
                 .foregroundStyle(.primary)
 
-            HStack(spacing: 5) {
-                ForEach(item.badges.prefix(3), id: \.self) { badge in
-                    Text(badge)
+            HStack(spacing: 6) {
+                if let y = metadata?.year, metadata?.matched == true, !y.isEmpty {
+                    Text(y)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let g = metadata?.genres?.first, metadata?.matched == true {
+                    Text("· \(g)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if let b = item.badges.first {
+                    Text(b)
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -936,9 +1040,7 @@ private struct MacMediaCard: View {
                 }
             }
         }
-        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
