@@ -1,6 +1,12 @@
-# OpenList Media
+# OpenList Media (v1.0.0)
 
 Multi-platform native high-bitrate media player with an embedded headless OpenList backend and end-to-end encrypted Cloudflare cloud sync across iOS, iPadOS, macOS, and Android.
+
+## Highlights in v1.0.0
+
+- **TMDB + Workers AI Poster Wall (`v5` Scraping Engine)**: Automatic poster, backdrop, synopsis, genre, and cast scraping backed by Cloudflare D1 caching, collection grouping tabs (e.g. `DVD-REMUX` / `蓝光REMUX`), TV quality-version switchers (`4K` / `1080P`), natural episode sorting, and manual rematching synced across devices.
+- **Native Quark QR Login**: Zero-cookie one-click Quark Pan authentication by scanning the in-app QR code across macOS, iOS/iPadOS, and Android.
+- **End-to-End Encrypted Cloud Sync**: PBKDF2 + AES-256-GCM encrypted storage configs, favorite library folders, TMDB rematch overrides, and multi-device Continue Watching progress.
 
 ## Architecture
 

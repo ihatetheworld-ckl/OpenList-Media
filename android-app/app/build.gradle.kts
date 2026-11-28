@@ -1,6 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val releaseSigningPropsFile = File(System.getProperty("user.home"), ".android/openlist-release-signing.properties")
+val releaseSigningProps = Properties().apply {
+    if (releaseSigningPropsFile.exists()) {
+        releaseSigningPropsFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -12,17 +21,34 @@ android {
         applicationId = "com.ihatetheworld.openlist"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "4.2.10"
+        versionCode = 2
+        versionName = "1.0.0"
 
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val storePath = releaseSigningProps.getProperty("storeFile")
+            if (!storePath.isNullOrBlank()) {
+                storeFile = File(storePath)
+                storePassword = releaseSigningProps.getProperty("storePassword")
+                keyAlias = releaseSigningProps.getProperty("keyAlias")
+                keyPassword = releaseSigningProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (releaseSigningPropsFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
