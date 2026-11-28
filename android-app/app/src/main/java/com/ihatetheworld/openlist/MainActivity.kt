@@ -79,6 +79,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -282,6 +283,7 @@ private fun OpenListNativeAppScreen(
     var showSyncDialog by remember { mutableStateOf(false) }
     var showLibraryManager by remember { mutableStateOf(false) }
     var showAddStorageDialog by remember { mutableStateOf(false) }
+    var editingQuarkStorage by remember { mutableStateOf<MediaStorageItem?>(null) }
     var showAdvancedConsole by remember { mutableStateOf(false) }
 
     val libraryGridState = rememberLazyGridState()
@@ -575,6 +577,7 @@ private fun OpenListNativeAppScreen(
                             onOpenLibraryManager = { showLibraryManager = true },
                             onRemoveLibraryFolder = { folderPath -> syncManager.removeLibraryFolder(folderPath) },
                             onOpenAddStorage = { showAddStorageDialog = true },
+                            onReauthQuark = { item -> editingQuarkStorage = item },
                             onToggleStorage = { item ->
                                 scope.launch {
                                     runCatching { repository.toggleStorage(item) }
@@ -647,18 +650,17 @@ private fun OpenListNativeAppScreen(
 
     if (showAddStorageDialog) {
         AddStorageDialog(
+            existingMounts = storages.map { it.mountPath },
             onDismiss = { showAddStorageDialog = false },
             onAddQuark = { mount, cookie, rootId, remark ->
-                scope.launch {
-                    runCatching {
-                        repository.addQuarkStorage(mount, cookie, rootId, remark)
-                    }.onSuccess {
-                        showAddStorageDialog = false
-                        refreshAllContent(true)
-                        Toast.makeText(context, "已添加片源并触发云同步", Toast.LENGTH_SHORT).show()
-                    }.onFailure { err ->
-                        Toast.makeText(context, err.message ?: "添加失败", Toast.LENGTH_LONG).show()
-                    }
+                try {
+                    repository.addQuarkStorage(mount, cookie, rootId, remark)
+                    showAddStorageDialog = false
+                    refreshAllContent(true)
+                    Toast.makeText(context, "已扫码添加夸克片源并同步", Toast.LENGTH_SHORT).show()
+                } catch (err: Throwable) {
+                    Toast.makeText(context, err.message ?: "添加失败", Toast.LENGTH_LONG).show()
+                    throw err
                 }
             },
             onAddWebDav = { mount, address, user, pass, remark ->
@@ -672,6 +674,24 @@ private fun OpenListNativeAppScreen(
                     }.onFailure { err ->
                         Toast.makeText(context, err.message ?: "添加失败", Toast.LENGTH_LONG).show()
                     }
+                }
+            }
+        )
+    }
+
+    editingQuarkStorage?.let { targetStorage ->
+        ReauthQuarkDialog(
+            storage = targetStorage,
+            onDismiss = { editingQuarkStorage = null },
+            onUpdateCookie = { newCookie ->
+                try {
+                    repository.updateQuarkCookie(targetStorage, newCookie)
+                    editingQuarkStorage = null
+                    refreshAllContent(true)
+                    Toast.makeText(context, "夸克授权已更新并云同步", Toast.LENGTH_SHORT).show()
+                } catch (err: Throwable) {
+                    Toast.makeText(context, err.message ?: "更新失败", Toast.LENGTH_LONG).show()
+                    throw err
                 }
             }
         )
@@ -1443,6 +1463,7 @@ private fun AccountTabView(
     onOpenLibraryManager: () -> Unit,
     onRemoveLibraryFolder: (String) -> Unit,
     onOpenAddStorage: () -> Unit,
+    onReauthQuark: (MediaStorageItem) -> Unit,
     onToggleStorage: (MediaStorageItem) -> Unit,
     onDeleteStorage: (MediaStorageItem) -> Unit,
     onOpenAdvancedConsole: () -> Unit
@@ -1693,6 +1714,15 @@ private fun AccountTabView(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        if (storage.driver == "Quark") {
+                            IconButton(onClick = { onReauthQuark(storage) }) {
+                                Icon(
+                                    Icons.Rounded.QrCodeScanner,
+                                    contentDescription = "扫码更新夸克授权",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                         Switch(
                             checked = !storage.disabled,
                             onCheckedChange = { onToggleStorage(storage) }
@@ -1755,18 +1785,24 @@ private fun EmptyStateCard(
 
 @Composable
 private fun AddStorageDialog(
+    existingMounts: List<String>,
     onDismiss: () -> Unit,
-    onAddQuark: (mountPath: String, cookie: String, rootId: String, remark: String) -> Unit,
+    onAddQuark: suspend (mountPath: String, cookie: String, rootId: String, remark: String) -> Unit,
     onAddWebDav: (mountPath: String, address: String, username: String, password: String, remark: String) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var driver by remember { mutableStateOf("Quark") }
-    var mountPath by remember { mutableStateOf("/Quark-Web") }
+    var mountPath by remember {
+        mutableStateOf(if (existingMounts.contains("/Quark-Web")) "/Quark-2" else "/Quark-Web")
+    }
     var remark by remember { mutableStateOf("") }
+    var showManualCookie by remember { mutableStateOf(false) }
     var cookie by remember { mutableStateOf("") }
     var rootId by remember { mutableStateOf("0") }
     var address by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1783,7 +1819,9 @@ private fun AddStorageDialog(
                         selected = driver == "Quark",
                         onClick = {
                             driver = "Quark"
-                            if (mountPath == "/WebDAV") mountPath = "/Quark-Web"
+                            if (mountPath == "/WebDAV") {
+                                mountPath = if (existingMounts.contains("/Quark-Web")) "/Quark-2" else "/Quark-Web"
+                            }
                         },
                         label = { Text("夸克网盘") }
                     )
@@ -1791,7 +1829,7 @@ private fun AddStorageDialog(
                         selected = driver == "WebDav",
                         onClick = {
                             driver = "WebDav"
-                            if (mountPath == "/Quark-Web") mountPath = "/WebDAV"
+                            if (mountPath.startsWith("/Quark")) mountPath = "/WebDAV"
                         },
                         label = { Text("WebDAV") }
                     )
@@ -1811,21 +1849,52 @@ private fun AddStorageDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (driver == "Quark") {
-                    OutlinedTextField(
-                        value = cookie,
-                        onValueChange = { cookie = it },
-                        label = { Text("夸克 Cookie") },
-                        minLines = 3,
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth()
+                    QuarkQrLoginPanel(
+                        onCookieCaptured = { capturedCookie, _ ->
+                            busy = true
+                            try {
+                                onAddQuark(mountPath, capturedCookie, rootId, remark)
+                            } finally {
+                                busy = false
+                            }
+                        }
                     )
-                    OutlinedTextField(
-                        value = rootId,
-                        onValueChange = { rootId = it },
-                        label = { Text("根目录 ID（默认 0）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    TextButton(
+                        onClick = { showManualCookie = !showManualCookie },
+                        modifier = Modifier.align(Alignment.Start)
+                    ) {
+                        Text(if (showManualCookie) "收起手动输入 Cookie" else "高级：手动粘贴 Cookie")
+                    }
+                    if (showManualCookie) {
+                        OutlinedTextField(
+                            value = cookie,
+                            onValueChange = { cookie = it },
+                            label = { Text("夸克 Cookie") },
+                            minLines = 3,
+                            maxLines = 5,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = rootId,
+                            onValueChange = { rootId = it },
+                            label = { Text("根目录 ID（默认 0）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    busy = true
+                                    runCatching { onAddQuark(mountPath, cookie, rootId, remark) }
+                                    busy = false
+                                }
+                            },
+                            enabled = !busy && mountPath.isNotBlank() && cookie.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("使用 Cookie 保存并同步")
+                        }
+                    }
                 } else {
                     OutlinedTextField(
                         value = address,
@@ -1853,19 +1922,89 @@ private fun AddStorageDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (driver == "Quark") {
-                        onAddQuark(mountPath, cookie, rootId, remark)
-                    } else {
-                        onAddWebDav(mountPath, address, username, password, remark)
-                    }
-                },
-                enabled = mountPath.isNotBlank() && ((driver == "Quark" && cookie.isNotBlank()) || (driver == "WebDav" && address.isNotBlank()))
-            ) {
-                Text("保存并同步")
+            if (driver == "WebDav") {
+                Button(
+                    onClick = { onAddWebDav(mountPath, address, username, password, remark) },
+                    enabled = mountPath.isNotBlank() && address.isNotBlank()
+                ) {
+                    Text("保存并同步")
+                }
             }
         },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun ReauthQuarkDialog(
+    storage: MediaStorageItem,
+    onDismiss: () -> Unit,
+    onUpdateCookie: suspend (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var showManual by remember { mutableStateOf(false) }
+    var cookie by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("扫码更新夸克授权") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "挂载路径：${storage.mountPath}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                QuarkQrLoginPanel(
+                    onCookieCaptured = { capturedCookie, _ ->
+                        busy = true
+                        try {
+                            onUpdateCookie(capturedCookie)
+                        } finally {
+                            busy = false
+                        }
+                    }
+                )
+                TextButton(
+                    onClick = { showManual = !showManual },
+                    modifier = Modifier.align(Alignment.Start)
+                ) {
+                    Text(if (showManual) "收起手动输入 Cookie" else "高级：手动粘贴 Cookie")
+                }
+                if (showManual) {
+                    OutlinedTextField(
+                        value = cookie,
+                        onValueChange = { cookie = it },
+                        label = { Text("新的夸克 Cookie") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                runCatching { onUpdateCookie(cookie) }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && cookie.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("更新并同步")
+                    }
+                }
+            }
+        },
+        confirmButton = {},
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
         }

@@ -375,6 +375,8 @@ final class MediaLibraryStore: ObservableObject {
             "root_folder_id": "0",
             "order_by": "file_name",
             "order_direction": "asc",
+            "use_transcoding_address": false,
+            "only_list_video_file": false,
         ]
         let additionData = try JSONSerialization.data(withJSONObject: additionObj)
         let additionStr = String(data: additionData, encoding: .utf8) ?? "{}"
@@ -443,15 +445,19 @@ final class MediaLibraryStore: ObservableObject {
             "cache_expiration": storage.cacheExpiration,
             "addition": additionStr,
             "remark": storage.remark,
-            "disabled": storage.disabled,
+            "disabled": false,
             "web_proxy": storage.webProxy,
             "webdav_policy": storage.webdavPolicy,
         ]
         try await withLocalRecovery { token in
             try await postVoid("admin/storage/update", body: body, token: token)
+            if storage.disabled {
+                try? await postVoid("admin/storage/enable?id=\(storage.id)", body: [:], token: token)
+            }
         }
         directoryCache.removeAll()
         await loadStorages()
+        await discoverLibraryRoot(forceRefresh: true)
         await CloudSyncManager.shared.syncIfSignedIn()
     }
 

@@ -227,6 +227,8 @@ class MediaLibraryRepository private constructor(private val appContext: Context
             put("root_folder_id", rootFolderId.trim().ifEmpty { "0" })
             put("order_by", "file_name")
             put("order_direction", "asc")
+            put("use_transcoding_address", false)
+            put("only_list_video_file", false)
         }.toString()
         withToken { tok ->
             OpenListClient.postJson(
@@ -277,6 +279,34 @@ class MediaLibraryRepository private constructor(private val appContext: Context
                 },
                 tok
             )
+        }
+        dirCache.clear()
+        syncManager.syncIfSignedInAsync()
+    }
+
+    suspend fun updateQuarkCookie(item: MediaStorageItem, newCookie: String) {
+        val additionObj = runCatching { JSONObject(item.additionJson) }.getOrElse { JSONObject() }
+        additionObj.put("cookie", newCookie.trim())
+        additionObj.put("use_transcoding_address", false)
+        withToken { tok ->
+            OpenListClient.postJson(
+                "admin/storage/update",
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("mount_path", item.mountPath)
+                    put("driver", item.driver)
+                    put("order", item.order)
+                    put("cache_expiration", 30)
+                    put("addition", additionObj.toString())
+                    put("remark", item.remark)
+                    put("disabled", false)
+                    put("enable_sign", item.enableSign)
+                },
+                tok
+            )
+            if (item.disabled) {
+                runCatching { OpenListClient.postJson("admin/storage/enable?id=${item.id}", JSONObject(), tok) }
+            }
         }
         dirCache.clear()
         syncManager.syncIfSignedInAsync()

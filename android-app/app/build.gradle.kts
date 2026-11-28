@@ -59,4 +59,5 @@ dependencies {
 
     implementation("dev.jdtech.mpv:libmpv:1.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.google.zxing:core:3.5.3")
 }

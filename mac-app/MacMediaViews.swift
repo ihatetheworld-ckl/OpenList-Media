@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import CryptoKit
 import Foundation
 import SwiftUI
@@ -307,6 +308,8 @@ final class MacMediaLibraryStore: ObservableObject {
             "root_folder_id": "0",
             "order_by": "file_name",
             "order_direction": "asc",
+            "use_transcoding_address": false,
+            "only_list_video_file": false,
         ]
         let additionStr = String(data: try JSONSerialization.data(withJSONObject: additionObj), encoding: .utf8) ?? "{}"
         let body: [String: Any] = [
@@ -371,14 +374,18 @@ final class MacMediaLibraryStore: ObservableObject {
             "cache_expiration": storage.cacheExpiration,
             "addition": additionStr,
             "remark": storage.remark,
-            "disabled": storage.disabled,
+            "disabled": false,
             "web_proxy": storage.webProxy,
             "webdav_policy": storage.webdavPolicy,
         ]
         let token = try await adminToken()
         try await postVoid("admin/storage/update", body: body, token: token)
+        if storage.disabled {
+            try? await postVoid("admin/storage/enable?id=\(storage.id)", body: [:], token: token)
+        }
         directoryCache.removeAll()
         await loadStorages()
+        await discoverLibraryRoot(forceRefresh: true)
         await MacCloudSyncManager.shared.syncIfSignedIn()
     }
 
@@ -1188,7 +1195,7 @@ struct MacAccountTabView: View {
                         }
                         Spacer()
                         if st.driver == "Quark" {
-                            Button("更新 Cookie") { editingStorage = st }
+                            Button("扫码更新授权") { editingStorage = st }
                         }
                         Button(st.disabled ? "启用" : "停用") {
                             Task { await store.toggleStorage(st) }
@@ -1314,12 +1321,299 @@ private struct MacAuthSheet: View {
     }
 }
 
+@MainActor
+final class MacQuarkQRLoginController: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case loadingQR
+        case waitingScan
+        case exchangingCookie
+        case succeeded(nickname: String?)
+        case expired
+        case failed(String)
+    }
+
+    @Published var phase: Phase = .idle
+    @Published var qrImage: NSImage?
+    @Published var qrURL: URL?
+
+    private var pollTask: Task<Void, Never>?
+    private let ciContext = CIContext()
+    private let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private let qrSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        return URLSession(configuration: cfg)
+    }()
+
+    func start(onCookieCaptured: @escaping @MainActor (String, String?) async -> Void) {
+        stop()
+        phase = .loadingQR
+        qrImage = nil
+        qrURL = nil
+
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await self.fetchQRToken()
+                guard !Task.isCancelled else { return }
+
+                var comps = URLComponents(string: "https://su.quark.cn/4_eMHBJ")!
+                comps.queryItems = [
+                    URLQueryItem(name: "token", value: token),
+                    URLQueryItem(name: "client_id", value: "532"),
+                    URLQueryItem(name: "ssb", value: "weblogin"),
+                    URLQueryItem(name: "uc_param_str", value: ""),
+                    URLQueryItem(name: "uc_biz_str", value: "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"),
+                ]
+                guard let url = comps.url else {
+                    throw NSError(domain: "QuarkQR", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法生成夸克登录二维码地址。"])
+                }
+                self.qrURL = url
+                self.qrImage = self.renderQRImage(url.absoluteString)
+                self.phase = .waitingScan
+
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    let poll = try await self.pollTicket(token: token)
+                    switch poll {
+                    case .waiting:
+                        continue
+                    case .expired:
+                        self.phase = .expired
+                        return
+                    case .ticket(let st):
+                        self.phase = .exchangingCookie
+                        let (cookie, nickname) = try await self.exchangeTicketForCookies(serviceTicket: st)
+                        guard !Task.isCancelled else { return }
+                        self.phase = .succeeded(nickname: nickname)
+                        await onCookieCaptured(cookie, nickname)
+                        return
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled {
+                    self.phase = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private enum PollOutcome {
+        case waiting
+        case expired
+        case ticket(String)
+    }
+
+    private func fetchQRToken() async throws -> String {
+        let reqID = UUID().uuidString.lowercased()
+        let url = URL(string: "https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&request_id=\(reqID)")!
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
+        let (data, _) = try await qrSession.data(for: req)
+        struct Resp: Decodable {
+            let status: Int
+            let message: String?
+            let data: Body?
+            struct Body: Decodable {
+                let members: Members?
+                struct Members: Decodable { let token: String? }
+            }
+        }
+        let decoded = try JSONDecoder().decode(Resp.self, from: data)
+        guard decoded.status == 2_000_000, let token = decoded.data?.members?.token, !token.isEmpty else {
+            throw NSError(domain: "QuarkQR", code: decoded.status, userInfo: [NSLocalizedDescriptionKey: decoded.message ?? "获取夸克二维码失败。"])
+        }
+        return token
+    }
+
+    private func pollTicket(token: String) async throws -> PollOutcome {
+        let reqID = UUID().uuidString.lowercased()
+        var comps = URLComponents(string: "https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: "532"),
+            URLQueryItem(name: "v", value: "1.2"),
+            URLQueryItem(name: "token", value: token),
+            URLQueryItem(name: "request_id", value: reqID),
+        ]
+        var req = URLRequest(url: comps.url!, timeoutInterval: 15)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
+        let (data, _) = try await qrSession.data(for: req)
+        struct Resp: Decodable {
+            let status: Int
+            let message: String?
+            let data: Body?
+            struct Body: Decodable {
+                let members: Members?
+                struct Members: Decodable { let service_ticket: String? }
+            }
+        }
+        let decoded = try JSONDecoder().decode(Resp.self, from: data)
+        if decoded.status == 2_000_000, let st = decoded.data?.members?.service_ticket, !st.isEmpty {
+            return .ticket(st)
+        }
+        if decoded.status == 50_004_002 { return .expired }
+        if decoded.status == 50_004_001 { return .waiting }
+        throw NSError(domain: "QuarkQR", code: decoded.status, userInfo: [NSLocalizedDescriptionKey: decoded.message ?? "扫码轮询失败。"])
+    }
+
+    private func exchangeTicketForCookies(serviceTicket: String) async throws -> (cookie: String, nickname: String?) {
+        var cookieMap: [String: String] = [:]
+
+        func mergeCookies(_ response: URLResponse, url: URL) {
+            guard let http = response as? HTTPURLResponse else { return }
+            var headers: [String: String] = [:]
+            for (k, v) in http.allHeaderFields {
+                if let ks = k as? String, let vs = v as? String {
+                    headers[ks] = vs
+                }
+            }
+            for c in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) {
+                cookieMap[c.name] = c.value
+            }
+        }
+
+        func request(_ url: URL, referer: String) async throws -> Data {
+            var req = URLRequest(url: url, timeoutInterval: 20)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+            req.setValue("https://pan.quark.cn", forHTTPHeaderField: "Origin")
+            if !cookieMap.isEmpty {
+                let header = cookieMap.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+                req.setValue(header, forHTTPHeaderField: "Cookie")
+            }
+            let (data, resp) = try await qrSession.data(for: req)
+            mergeCookies(resp, url: url)
+            return data
+        }
+
+        _ = try? await request(URL(string: "https://pan.quark.cn/list")!, referer: "https://pan.quark.cn/")
+
+        var infoComps = URLComponents(string: "https://pan.quark.cn/account/info")!
+        infoComps.queryItems = [
+            URLQueryItem(name: "st", value: serviceTicket),
+            URLQueryItem(name: "lw", value: "scan"),
+        ]
+        let infoData = try await request(infoComps.url!, referer: "https://pan.quark.cn/")
+        struct AccountResp: Decodable {
+            let success: Bool?
+            let msg: String?
+            let data: AccountData?
+            struct AccountData: Decodable { let nickname: String? }
+        }
+        let info = try? JSONDecoder().decode(AccountResp.self, from: infoData)
+        if let info, info.success == false {
+            throw NSError(domain: "QuarkQR", code: 2, userInfo: [NSLocalizedDescriptionKey: info.msg ?? "夸克票据兑换失败。"])
+        }
+
+        _ = try? await request(URL(string: "https://drive-pc.quark.cn/1/clouddrive/config?pr=ucpro&fr=pc&uc_param_str=")!, referer: "https://pan.quark.cn/")
+        _ = try? await request(URL(string: "https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true&_ch=home")!, referer: "https://pan.quark.cn/")
+        _ = try? await request(URL(string: "https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=0&_page=1&_size=1&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,updated_at:desc")!, referer: "https://pan.quark.cn/")
+
+        guard cookieMap["__pus"] != nil || cookieMap["__puus"] != nil else {
+            throw NSError(domain: "QuarkQR", code: 3, userInfo: [NSLocalizedDescriptionKey: "未捕获到夸克 Cookie，请刷新二维码重试。"])
+        }
+        let finalCookie = cookieMap.keys.sorted().map { "\($0)=\(cookieMap[$0] ?? "")" }.joined(separator: "; ")
+        return (finalCookie, info?.data?.nickname)
+    }
+
+    private func renderQRImage(_ text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 200, height: 200))
+    }
+}
+
+private struct MacQuarkQRCodePanel: View {
+    @ObservedObject var qr: MacQuarkQRLoginController
+    let onRefresh: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 196, height: 196)
+                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+
+                if let image = qr.qrImage {
+                    Image(nsImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 172, height: 172)
+                        .opacity(qr.phase == .expired ? 0.18 : 1.0)
+                } else if qr.phase == .loadingQR {
+                    ProgressView("生成二维码…")
+                } else {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.gray)
+                }
+
+                if qr.phase == .expired {
+                    Button("点击刷新") { onRefresh() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+
+            switch qr.phase {
+            case .idle, .loadingQR:
+                Text("正在获取夸克官方登录二维码…")
+                    .font(.caption).foregroundStyle(.secondary)
+            case .waitingScan:
+                Text("请使用手机夸克 App 扫描二维码（登录成功后自动配置并同步）")
+                    .font(.caption).foregroundStyle(.secondary)
+            case .exchangingCookie:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("已扫码，正在自动读取登录态并保存…")
+                        .font(.caption).foregroundStyle(Color.accentColor)
+                }
+            case .succeeded(let nick):
+                Text(nick.map { "已授权账号「\($0)」，正在同步片源…" } ?? "授权成功，正在保存并同步…")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.green)
+            case .expired:
+                Text("二维码已过期，请刷新重试")
+                    .font(.caption).foregroundStyle(.orange)
+            case .failed(let msg):
+                Text(msg).font(.caption).foregroundStyle(.red)
+            }
+
+            Button("刷新二维码") { onRefresh() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 private struct MacAddStorageSheet: View {
     @ObservedObject var store: MacMediaLibraryStore
+    @StateObject private var qr = MacQuarkQRLoginController()
     @Environment(\.dismiss) private var dismiss
 
     @State private var isWebDAV = false
-    @State private var mountPath = "/Quark-New"
+    @State private var mountPath = "/Quark-Web"
+    @State private var showManualCookie = false
     @State private var cookie = ""
     @State private var url = ""
     @State private var user = ""
@@ -1335,78 +1629,179 @@ private struct MacAddStorageSheet: View {
                 Text("WebDAV").tag(true)
             }
             .pickerStyle(.segmented)
-            TextField("挂载路径（例如 /Quark-4K）", text: $mountPath)
+            TextField("挂载路径（例如 /Quark-Web）", text: $mountPath)
+
             if !isWebDAV {
-                TextField("粘贴夸克网页版 Cookie", text: $cookie)
+                MacQuarkQRCodePanel(qr: qr) {
+                    startQRFlow()
+                }
+
+                DisclosureGroup("高级：手动粘贴 Cookie", isExpanded: $showManualCookie) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("粘贴夸克网页版 Cookie", text: $cookie)
+                        Button("使用 Cookie 保存并同步") {
+                            saveManualQuark()
+                        }
+                        .disabled(busy || mountPath.isEmpty || cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(.top, 6)
+                }
             } else {
                 TextField("WebDAV 地址", text: $url)
                 TextField("用户名", text: $user)
                 SecureField("密码", text: $pass)
             }
+
             if let errMsg { Text(errMsg).foregroundStyle(.red).font(.caption) }
+
             HStack {
-                Button("取消") { dismiss() }
-                Spacer()
-                Button("保存并同步") {
-                    busy = true
-                    Task {
-                        defer { busy = false }
-                        do {
-                            if !isWebDAV {
-                                try await store.addQuarkStorage(mountPath: mountPath, cookie: cookie)
-                            } else {
-                                try await store.addWebDAVStorage(mountPath: mountPath, address: url, username: user, password: pass)
-                            }
-                            dismiss()
-                        } catch {
-                            errMsg = error.localizedDescription
-                        }
-                    }
+                Button("取消") {
+                    qr.stop()
+                    dismiss()
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(busy || mountPath.isEmpty)
+                Spacer()
+                if isWebDAV {
+                    Button("保存并同步") {
+                        saveWebDAV()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || mountPath.isEmpty || url.isEmpty)
+                }
             }
         }
         .padding(22)
-        .frame(width: 440)
+        .frame(width: 460)
+        .onAppear {
+            if store.storages.contains(where: { $0.mountPath == "/Quark-Web" }) {
+                mountPath = "/Quark-2"
+            }
+            if !isWebDAV {
+                startQRFlow()
+            }
+        }
+        .onChange(of: isWebDAV) { _, webdav in
+            if webdav { qr.stop() } else { startQRFlow() }
+        }
+        .onDisappear {
+            qr.stop()
+        }
+    }
+
+    private func startQRFlow() {
+        errMsg = nil
+        qr.start { capturedCookie, _ in
+            busy = true
+            defer { busy = false }
+            do {
+                try await store.addQuarkStorage(mountPath: mountPath, cookie: capturedCookie)
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveManualQuark() {
+        busy = true
+        errMsg = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await store.addQuarkStorage(mountPath: mountPath, cookie: cookie)
+                qr.stop()
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveWebDAV() {
+        busy = true
+        errMsg = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await store.addWebDAVStorage(mountPath: mountPath, address: url, username: user, password: pass)
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
     }
 }
 
 private struct MacEditCookieSheet: View {
     let storage: MacManagedStorage
     @ObservedObject var store: MacMediaLibraryStore
+    @StateObject private var qr = MacQuarkQRLoginController()
     @Environment(\.dismiss) private var dismiss
 
+    @State private var showManualCookie = false
     @State private var cookie = ""
     @State private var busy = false
     @State private var errMsg: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("更新夸克 Cookie · \(storage.mountPath)").font(.title3.bold())
-            TextField("粘贴新的夸克 Cookie", text: $cookie)
+            Text("扫码更新夸克授权 · \(storage.mountPath)").font(.title3.bold())
+            MacQuarkQRCodePanel(qr: qr) {
+                startQRFlow()
+            }
             if let errMsg { Text(errMsg).foregroundStyle(.red).font(.caption) }
-            HStack {
-                Button("取消") { dismiss() }
-                Spacer()
-                Button("更新并同步") {
-                    busy = true
-                    Task {
-                        defer { busy = false }
-                        do {
-                            try await store.updateQuarkCookie(storage, newCookie: cookie)
-                            dismiss()
-                        } catch {
-                            errMsg = error.localizedDescription
+
+            DisclosureGroup("高级：手动粘贴 Cookie", isExpanded: $showManualCookie) {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("粘贴新的夸克 Cookie", text: $cookie)
+                    Button("更新并同步") {
+                        busy = true
+                        errMsg = nil
+                        Task {
+                            defer { busy = false }
+                            do {
+                                try await store.updateQuarkCookie(storage, newCookie: cookie)
+                                qr.stop()
+                                dismiss()
+                            } catch {
+                                errMsg = error.localizedDescription
+                            }
                         }
                     }
+                    .disabled(busy || cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(busy || cookie.isEmpty)
+                .padding(.top, 6)
+            }
+
+            HStack {
+                Button("取消") {
+                    qr.stop()
+                    dismiss()
+                }
+                Spacer()
             }
         }
         .padding(22)
-        .frame(width: 440)
+        .frame(width: 460)
+        .onAppear {
+            startQRFlow()
+        }
+        .onDisappear {
+            qr.stop()
+        }
+    }
+
+    private func startQRFlow() {
+        errMsg = nil
+        qr.start { capturedCookie, _ in
+            busy = true
+            defer { busy = false }
+            do {
+                try await store.updateQuarkCookie(storage, newCookie: capturedCookie)
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
     }
 }
 
