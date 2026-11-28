@@ -29,6 +29,8 @@ struct MediaMetadata: Codable, Hashable {
     let seasons_count: Int?
     let episodes_count: Int?
     let is_collection: Bool?
+    let is_tmdb_collection: Bool?
+    let is_group_folder: Bool?
 
     var displayRating: String? {
         guard let r = rating, r > 0 else { return nil }
@@ -151,6 +153,128 @@ struct MacRemoteImage<Placeholder: View>: View {
     }
 }
 
+// MARK: - Media Classification & Natural Episode Sorting
+
+struct ScrapeParentContext {
+    let name: String
+    let collectionId: Int?
+    let mediaType: String
+}
+
+enum MacMediaClassifier {
+    private static let audioExtensions: Set<String> = ["mp3", "m4a", "flac", "wav", "aac", "ogg", "wma", "opus"]
+
+    static func isAudioFile(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return audioExtensions.contains(ext)
+    }
+
+    static func isDisplayableMedia(_ item: MacMediaItem, allowAudio: Bool = false) -> Bool {
+        if item.isDir || item.isVideo { return true }
+        return allowAudio && isAudioFile(item.name)
+    }
+
+    static func isEpisodeFile(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"^\d{1,3}(?:\.\d+)?[.\s_-]"#,
+            #"(?i)^\d{1,3}\.(?:mp4|mkv|ts|avi|mov|flv|webm|m2ts)$"#,
+            #"^第\s*\d+(?:\.\d+)?\s*[集话]"#,
+            #"(?i)^(?:EP?|S\d+E)\d+"#
+        ]
+        return patterns.contains { trimmed.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    static func episodeSortNumber(_ name: String) -> Double? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"^第\s*(\d+(?:\.\d+)?)\s*[集话]"#,
+            #"(?i)^S\d+E(\d+(?:\.\d+)?)"#,
+            #"(?i)^EP?(\d+(?:\.\d+)?)"#,
+            #"^(\d{1,3}(?:\.\d+)?)(?:[.\s_-]|$)"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               m.numberOfRanges > 1,
+               let range = Range(m.range(at: 1), in: trimmed),
+               let num = Double(trimmed[range]) {
+                return num
+            }
+        }
+        return nil
+    }
+
+    static func sortEpisodes(_ items: [MacMediaItem]) -> [MacMediaItem] {
+        items.sorted { a, b in
+            if a.isDir != b.isDir { return a.isDir && !b.isDir }
+            switch (episodeSortNumber(a.name), episodeSortNumber(b.name)) {
+            case let (na?, nb?) where na != nb:
+                return na < nb
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+        }
+    }
+
+    static func isCollectionGroupFolderName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exactPattern = #"(?i)^(?:4k|2160p|1080p|720p|remux|blu-?ray|web-?dl|dvd(?:[-_\s]*remux)?|蓝光(?:[-_\s]*remux|原盘)?|国语\d*p?|粤语\d*p?|中字|前两部|前三部)$"#
+        if trimmed.range(of: exactPattern, options: .regularExpression) != nil { return true }
+        return trimmed.range(of: #"[（(](?:真人|动漫|动画|剧场版|TV版|电影版)[)）]\s*$"#, options: .regularExpression) != nil
+    }
+
+    static func collectionGroupLabel(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let regex = try? NSRegularExpression(pattern: #"[（(](真人|动漫|动画|剧场版|TV版|电影版)[)）]\s*$"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           m.numberOfRanges > 1,
+           let r = Range(m.range(at: 1), in: trimmed) {
+            return String(trimmed[r])
+        }
+        return trimmed
+    }
+
+    static func isQualityVersionFolderName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(
+            of: #"(?i)(?:^|[\s（(\[【._-])(?:4k|2160p|1080p|720p|480p|hdr|dv|remux|蓝光|高码|完整\d+集|1080p版|4k版|有声剧|番外|特别篇)(?:$|[\s）)\]】._-]|版)"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    static func qualityVersionLabel(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upper = trimmed.uppercased()
+        if trimmed.contains("有声剧") { return "有声剧" }
+        var tags: [String] = []
+        if upper.contains("4K") || upper.contains("2160P") { tags.append("4K") }
+        else if upper.contains("1080P") { tags.append("1080P") }
+        else if upper.contains("720P") { tags.append("720P") }
+        if upper.contains("REMUX") { tags.append("REMUX") }
+        if let regex = try? NSRegularExpression(pattern: #"完整\s*\d+\s*集"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r = Range(m.range, in: trimmed) {
+            tags.append(String(trimmed[r]))
+        }
+        return tags.isEmpty ? trimmed : tags.joined(separator: " ")
+    }
+
+    static func qualityVersionPriority(_ name: String) -> Int {
+        let upper = name.uppercased()
+        if name.contains("有声剧") || name.contains("花絮") { return 90 }
+        if upper.contains("4K") || upper.contains("2160P") { return 10 }
+        if name.contains("完整") && upper.contains("1080P") { return 20 }
+        if upper.contains("1080P") { return 30 }
+        if upper.contains("720P") { return 40 }
+        return 50
+    }
+}
+
 // MARK: - Metadata Store
 
 @MainActor
@@ -171,7 +295,7 @@ final class MacMediaMetadataStore: ObservableObject {
 
     private var cacheFileURL: URL {
         let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache_v3.json")
+        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache_v4.json")
     }
 
     private init() {
@@ -182,13 +306,26 @@ final class MacMediaMetadataStore: ObservableObject {
         itemsByPath[MacCloudSyncManager.normalizeLibraryPath(path)]
     }
 
-    func scrapeItems(_ items: [MacMediaItem], store: MacMediaLibraryStore, force: Bool = false) async {
+    func scrapeItems(
+        _ items: [MacMediaItem],
+        store: MacMediaLibraryStore,
+        force: Bool = false,
+        parentContext: ScrapeParentContext? = nil
+    ) async {
         let sync = MacCloudSyncManager.shared
         guard sync.isSignedIn, !sync.bearerToken.isEmpty else { return }
 
         let targets = items.filter { item in
             let norm = MacCloudSyncManager.normalizeLibraryPath(item.path)
             guard item.isDir || item.isVideo else { return false }
+            if parentContext?.mediaType == "tv" {
+                if !item.isDir || MacMediaClassifier.isQualityVersionFolderName(item.name) {
+                    return false
+                }
+            }
+            if !item.isDir && MacMediaClassifier.isEpisodeFile(item.name) {
+                return false
+            }
             guard !inFlightPaths.contains(norm) else { return false }
             if force { return true }
             if let existing = itemsByPath[norm] {
@@ -213,7 +350,13 @@ final class MacMediaMetadataStore: ObservableObject {
                     let norm = MacCloudSyncManager.normalizeLibraryPath(item.path)
                     inFlightPaths.insert(norm)
                     group.addTask { [weak self] in
-                        await self?.scrapeSingle(item: item, normalizedPath: norm, store: store, force: force)
+                        await self?.scrapeSingle(
+                            item: item,
+                            normalizedPath: norm,
+                            store: store,
+                            force: force,
+                            parentContext: parentContext
+                        )
                     }
                 }
             }
@@ -221,7 +364,13 @@ final class MacMediaMetadataStore: ObservableObject {
         saveCache()
     }
 
-    private func scrapeSingle(item: MacMediaItem, normalizedPath: String, store: MacMediaLibraryStore, force: Bool) async {
+    private func scrapeSingle(
+        item: MacMediaItem,
+        normalizedPath: String,
+        store: MacMediaLibraryStore,
+        force: Bool,
+        parentContext: ScrapeParentContext?
+    ) async {
         defer { inFlightPaths.remove(normalizedPath) }
         let sync = MacCloudSyncManager.shared
         guard sync.isSignedIn, !sync.bearerToken.isEmpty else { return }
@@ -240,9 +389,17 @@ final class MacMediaMetadataStore: ObservableObject {
 
         var body: [String: Any] = [
             "name": item.name,
+            "is_dir": item.isDir,
             "children": childrenNames,
             "force": force,
         ]
+        if let parentContext {
+            body["parent_name"] = parentContext.name
+            body["parent_type"] = parentContext.mediaType
+            if let cid = parentContext.collectionId, cid > 0 {
+                body["parent_collection_id"] = cid
+            }
+        }
         if let ov = sync.mediaOverrides[normalizedPath] {
             body["override"] = [
                 "media_type": ov.media_type,
@@ -326,6 +483,12 @@ struct MacDetailDestination: Hashable {
     let item: MacMediaItem
 }
 
+struct MacCollectionGroupTab: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let items: [MacMediaItem]
+}
+
 struct MacMediaDetailView: View {
     let item: MacMediaItem
     @ObservedObject var store: MacMediaLibraryStore
@@ -333,6 +496,12 @@ struct MacMediaDetailView: View {
     @ObservedObject private var metaStore = MacMediaMetadataStore.shared
 
     @State private var childItems: [MacMediaItem] = []
+    @State private var collectionGroups: [MacCollectionGroupTab] = []
+    @State private var selectedGroupId: String = "__all__"
+    @State private var versionDirs: [MacMediaItem] = []
+    @State private var selectedVersionPath: String? = nil
+    @State private var versionItemsByPath: [String: [MacMediaItem]] = [:]
+    @State private var isLoadingVersionItems = false
     @State private var isLoadingChildren = false
     @State private var showRematchSheet = false
 
@@ -340,14 +509,41 @@ struct MacMediaDetailView: View {
         metaStore.metadata(for: item.path)
     }
 
+    private var isCollectionItem: Bool {
+        meta?.is_collection == true || meta?.media_type == "collection"
+    }
+
+    private var activeVersionItems: [MacMediaItem] {
+        guard let vPath = selectedVersionPath else { return [] }
+        return versionItemsByPath[vPath] ?? []
+    }
+
     private var playableVideos: [MacMediaItem] {
         if item.isVideo { return [item] }
+        if !versionDirs.isEmpty {
+            let fromSelected = activeVersionItems.filter(\.isVideo)
+            if !fromSelected.isEmpty { return fromSelected }
+            return versionDirs.compactMap { versionItemsByPath[$0.path] }.flatMap { $0 }.filter(\.isVideo)
+        }
         return childItems.filter(\.isVideo)
     }
 
     private var primaryPlayable: MacMediaItem? {
         if item.isVideo { return item }
-        return playableVideos.sorted { $0.size > $1.size }.first
+        let videos = playableVideos
+        guard !videos.isEmpty else { return nil }
+        if meta?.media_type == "tv" || videos.count >= 3 || !versionDirs.isEmpty {
+            if let inProgress = videos.compactMap({ v -> (MacMediaItem, Int)? in
+                guard let s = sync.savedProgress(for: v.path),
+                      s.position >= 3,
+                      (s.duration <= 0 || s.position < s.duration - 30) else { return nil }
+                return (v, s.updated_at)
+            }).max(by: { $0.1 < $1.1 })?.0 {
+                return inProgress
+            }
+            return MacMediaClassifier.sortEpisodes(videos).first ?? videos.first
+        }
+        return videos.sorted { $0.size > $1.size }.first
     }
 
     private var savedResumeEntry: PlaybackProgressEntry? {
@@ -358,6 +554,16 @@ struct MacMediaDetailView: View {
             return nil
         }
         return saved
+    }
+
+    private var displayedCollectionItems: [MacMediaItem] {
+        if collectionGroups.isEmpty {
+            return childItems
+        }
+        if selectedGroupId == "__all__" {
+            return collectionGroups.flatMap(\.items)
+        }
+        return collectionGroups.first(where: { $0.id == selectedGroupId })?.items ?? childItems
     }
 
     var body: some View {
@@ -448,15 +654,123 @@ struct MacMediaDetailView: View {
             MacRematchSheet(item: item, metaStore: metaStore)
         }
         .task(id: item.path) {
-            await metaStore.scrapeItems([item], store: store, force: false)
-            if item.isDir {
-                isLoadingChildren = true
-                if let entries = try? await store.listDirectory(path: item.path, forceRefresh: false) {
-                    childItems = store.sortItems(entries)
-                    await metaStore.scrapeItems(childItems, store: store, force: false)
+            await loadDetailContents()
+        }
+    }
+
+    private func loadDetailContents() async {
+        await metaStore.scrapeItems([item], store: store, force: false)
+        guard item.isDir else { return }
+
+        isLoadingChildren = true
+        defer { isLoadingChildren = false }
+
+        guard let rawEntries = try? await store.listDirectory(path: item.path, forceRefresh: false) else {
+            return
+        }
+        let filtered = rawEntries.filter { MacMediaClassifier.isDisplayableMedia($0, allowAudio: false) }
+        let sortedBase = store.sortItems(filtered)
+
+        let currentMeta = metaStore.metadata(for: item.path)
+        let isColl = currentMeta?.is_collection == true || currentMeta?.media_type == "collection"
+        let parentCtx = ScrapeParentContext(
+            name: item.name,
+            collectionId: currentMeta?.is_tmdb_collection == true ? currentMeta?.tmdb_id : nil,
+            mediaType: currentMeta?.media_type ?? (isColl ? "collection" : "")
+        )
+
+        if isColl {
+            versionDirs = []
+            selectedVersionPath = nil
+            versionItemsByPath = [:]
+            childItems = sortedBase
+
+            // Inspect whether this collection contains format/category group subfolders (e.g. DVD-REMUX / 蓝光REMUX / 真人 / 动漫)
+            var builtGroups: [MacCollectionGroupTab] = []
+            var groupedSourcePaths: Set<String> = []
+            var flattenedForScrape: [MacMediaItem] = []
+
+            for sub in sortedBase where sub.isDir && MacMediaClassifier.isCollectionGroupFolderName(sub.name) {
+                if let subRaw = try? await store.listDirectory(path: sub.path, forceRefresh: false) {
+                    let subMedia = store.sortItems(subRaw.filter { MacMediaClassifier.isDisplayableMedia($0, allowAudio: false) })
+                    if subMedia.count >= 2 {
+                        builtGroups.append(MacCollectionGroupTab(
+                            id: sub.path,
+                            label: MacMediaClassifier.collectionGroupLabel(sub.name),
+                            items: subMedia
+                        ))
+                        groupedSourcePaths.insert(sub.path)
+                        flattenedForScrape.append(contentsOf: subMedia)
+                    }
                 }
-                isLoadingChildren = false
             }
+
+            if !builtGroups.isEmpty {
+                let remaining = sortedBase.filter { !groupedSourcePaths.contains($0.path) }
+                if !remaining.isEmpty {
+                    builtGroups.append(MacCollectionGroupTab(id: "__direct__", label: "正片/其他", items: remaining))
+                    flattenedForScrape.append(contentsOf: remaining)
+                }
+                collectionGroups = builtGroups
+                selectedGroupId = "__all__"
+                await metaStore.scrapeItems(flattenedForScrape, store: store, force: false, parentContext: parentCtx)
+            } else {
+                collectionGroups = []
+                await metaStore.scrapeItems(sortedBase, store: store, force: false, parentContext: parentCtx)
+            }
+            return
+        }
+
+        // Single TV show or movie folder: detect quality/version subfolders (e.g. 4K, 1080P, 1080P版 完整39集, 有声剧)
+        collectionGroups = []
+        let qDirs = sortedBase
+            .filter { $0.isDir && MacMediaClassifier.isQualityVersionFolderName($0.name) }
+            .sorted { a, b in
+                let pa = MacMediaClassifier.qualityVersionPriority(a.name)
+                let pb = MacMediaClassifier.qualityVersionPriority(b.name)
+                if pa != pb { return pa < pb }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+
+        if !qDirs.isEmpty {
+            versionDirs = qDirs
+            let nonVersionItems = sortedBase.filter { child in
+                !qDirs.contains(where: { $0.path == child.path })
+            }
+            childItems = MacMediaClassifier.sortEpisodes(nonVersionItems)
+
+            if let firstDir = qDirs.first {
+                selectedVersionPath = firstDir.path
+                await loadVersionFolder(firstDir)
+            }
+
+            let subFoldersToScrape = nonVersionItems.filter(\.isDir)
+            if !subFoldersToScrape.isEmpty {
+                await metaStore.scrapeItems(subFoldersToScrape, store: store, force: false, parentContext: parentCtx)
+            }
+        } else {
+            versionDirs = []
+            selectedVersionPath = nil
+            versionItemsByPath = [:]
+            childItems = MacMediaClassifier.sortEpisodes(sortedBase)
+
+            let subDirsToScrape = childItems.filter(\.isDir)
+            if !subDirsToScrape.isEmpty {
+                await metaStore.scrapeItems(subDirsToScrape, store: store, force: false, parentContext: parentCtx)
+            }
+        }
+    }
+
+    private func loadVersionFolder(_ dir: MacMediaItem) async {
+        if versionItemsByPath[dir.path] != nil { return }
+        isLoadingVersionItems = true
+        defer { isLoadingVersionItems = false }
+        let allowAudio = dir.name.contains("有声剧")
+        if let raw = try? await store.listDirectory(path: dir.path, forceRefresh: false) {
+            let filtered = raw.filter { MacMediaClassifier.isDisplayableMedia($0, allowAudio: allowAudio) }
+            versionItemsByPath[dir.path] = MacMediaClassifier.sortEpisodes(filtered)
+        } else {
+            versionItemsByPath[dir.path] = []
         }
     }
 
@@ -542,10 +856,6 @@ struct MacMediaDetailView: View {
         }
     }
 
-    private var isCollectionItem: Bool {
-        meta?.is_collection == true || meta?.media_type == "collection"
-    }
-
     private var actionButtonsRow: some View {
         HStack(spacing: 12) {
             if !isCollectionItem {
@@ -589,90 +899,179 @@ struct MacMediaDetailView: View {
 
     private let collectionColumns = [GridItem(.adaptive(minimum: 145, maximum: 180), spacing: 16)]
 
-    private var directoryContentsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(isCollectionItem ? "合集影片 (\(childItems.count))" : "片源内容 (\(childItems.count))")
-                    .font(.title3.bold())
-                if isLoadingChildren {
-                    ProgressView().controlSize(.small)
-                }
-            }
+    private func filterChipButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(active ? .semibold : .regular))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(active ? Color.accentColor : Color.secondary.opacity(0.15), in: Capsule())
+                .foregroundStyle(active ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
 
-            if childItems.isEmpty && !isLoadingChildren {
-                Text("目录下暂无可读文件")
-                    .foregroundStyle(.secondary)
-            } else if isCollectionItem {
-                LazyVGrid(columns: collectionColumns, spacing: 18) {
-                    ForEach(childItems) { child in
-                        let cMeta = metaStore.metadata(for: child.path)
-                        NavigationLink(value: MacDetailDestination(item: child)) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ZStack {
-                                    MacRemoteImage(relativePath: cMeta?.poster_path, contentMode: .fill) {
-                                        ZStack(alignment: .bottomLeading) {
-                                            LinearGradient(
-                                                colors: [Color(red: 0.16, green: 0.24, blue: 0.40), Color(red: 0.08, green: 0.12, blue: 0.22)],
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            )
-                                            Image(systemName: child.isDir ? "film.stack.fill" : "play.rectangle.fill")
-                                                .font(.title2)
-                                                .foregroundStyle(.white.opacity(0.88))
-                                                .padding(10)
+    private var directoryContentsSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if isCollectionItem {
+                HStack {
+                    Text("合集影片 (\(displayedCollectionItems.count))")
+                        .font(.title3.bold())
+                    if isLoadingChildren {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
+                if !collectionGroups.isEmpty {
+                    let totalCount = collectionGroups.reduce(0) { $0 + $1.items.count }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            filterChipButton("全部 (\(totalCount))", active: selectedGroupId == "__all__") {
+                                selectedGroupId = "__all__"
+                            }
+                            ForEach(collectionGroups) { grp in
+                                filterChipButton("\(grp.label) (\(grp.items.count))", active: selectedGroupId == grp.id) {
+                                    selectedGroupId = grp.id
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if displayedCollectionItems.isEmpty && !isLoadingChildren {
+                    Text("目录下暂无可读影片")
+                        .foregroundStyle(.secondary)
+                } else {
+                    LazyVGrid(columns: collectionColumns, spacing: 18) {
+                        ForEach(displayedCollectionItems) { child in
+                            let cMeta = metaStore.metadata(for: child.path)
+                            NavigationLink(value: MacDetailDestination(item: child)) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ZStack {
+                                        MacRemoteImage(relativePath: cMeta?.poster_path, contentMode: .fill) {
+                                            ZStack(alignment: .bottomLeading) {
+                                                LinearGradient(
+                                                    colors: [Color(red: 0.16, green: 0.24, blue: 0.40), Color(red: 0.08, green: 0.12, blue: 0.22)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                                Image(systemName: child.isDir ? "film.stack.fill" : "play.rectangle.fill")
+                                                    .font(.title2)
+                                                    .foregroundStyle(.white.opacity(0.88))
+                                                    .padding(10)
+                                            }
                                         }
-                                    }
-                                    VStack {
-                                        HStack {
-                                            if let r = cMeta?.displayRating {
-                                                Label(r, systemImage: "star.fill")
-                                                    .font(.caption2.bold())
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(.black.opacity(0.62), in: Capsule())
-                                                    .foregroundStyle(.yellow)
+                                        VStack {
+                                            HStack {
+                                                if let r = cMeta?.displayRating {
+                                                    Label(r, systemImage: "star.fill")
+                                                        .font(.caption2.bold())
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(.black.opacity(0.62), in: Capsule())
+                                                        .foregroundStyle(.yellow)
+                                                }
+                                                Spacer()
                                             }
                                             Spacer()
                                         }
-                                        Spacer()
+                                        .padding(6)
                                     }
-                                    .padding(6)
-                                }
-                                .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                Text(cMeta?.matched == true ? (cMeta?.title ?? child.displayTitle) : child.displayTitle)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .foregroundStyle(.primary)
-                                if let y = cMeta?.year, cMeta?.matched == true, !y.isEmpty {
-                                    Text(y).font(.caption2).foregroundStyle(.secondary)
+                                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text(cMeta?.matched == true ? (cMeta?.title ?? child.displayTitle) : child.displayTitle)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .foregroundStyle(.primary)
+                                    if let y = cMeta?.year, cMeta?.matched == true, !y.isEmpty {
+                                        Text(y).font(.caption2).foregroundStyle(.secondary)
+                                    }
                                 }
                             }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                    }
+                }
+            } else if !versionDirs.isEmpty {
+                HStack {
+                    Text("版本与剧集 (\(activeVersionItems.count))")
+                        .font(.title3.bold())
+                    if isLoadingChildren || isLoadingVersionItems {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(versionDirs) { dir in
+                            filterChipButton(MacMediaClassifier.qualityVersionLabel(dir.name), active: selectedVersionPath == dir.path) {
+                                selectedVersionPath = dir.path
+                                Task { await loadVersionFolder(dir) }
+                            }
+                        }
+                    }
+                }
+
+                if activeVersionItems.isEmpty && !isLoadingVersionItems {
+                    Text("该版本目录下暂无可读媒体文件")
+                        .foregroundStyle(.secondary)
+                } else {
+                    LazyVStack(spacing: 8) {
+                        ForEach(activeVersionItems) { entry in
+                            childNavigationOrPlayRow(entry)
+                        }
+                    }
+                }
+
+                if !childItems.isEmpty {
+                    Text("其他片源 (\(childItems.count))")
+                        .font(.headline)
+                        .padding(.top, 6)
+                    LazyVStack(spacing: 8) {
+                        ForEach(childItems) { child in
+                            childNavigationOrPlayRow(child)
+                        }
                     }
                 }
             } else {
-                LazyVStack(spacing: 8) {
-                    ForEach(childItems) { child in
-                        if child.isDir {
-                            NavigationLink(value: MacDetailDestination(item: child)) {
-                                childRow(child)
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            Button {
-                                if child.isVideo {
-                                    store.playVideo(at: child.path)
-                                }
-                            } label: {
-                                childRow(child)
-                            }
-                            .buttonStyle(.plain)
+                HStack {
+                    Text(meta?.media_type == "tv" ? "选集列表 (\(childItems.count))" : "片源内容 (\(childItems.count))")
+                        .font(.title3.bold())
+                    if isLoadingChildren {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
+                if childItems.isEmpty && !isLoadingChildren {
+                    Text("目录下暂无可读文件")
+                        .foregroundStyle(.secondary)
+                } else {
+                    LazyVStack(spacing: 8) {
+                        ForEach(childItems) { child in
+                            childNavigationOrPlayRow(child)
                         }
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func childNavigationOrPlayRow(_ child: MacMediaItem) -> some View {
+        if child.isDir {
+            NavigationLink(value: MacDetailDestination(item: child)) {
+                childRow(child)
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button {
+                if child.isVideo || MacMediaClassifier.isAudioFile(child.name) {
+                    store.playVideo(at: child.path)
+                }
+            } label: {
+                childRow(child)
+            }
+            .buttonStyle(.plain)
         }
     }
 

@@ -59,7 +59,9 @@ data class MediaMetadata(
     val cast: List<MediaCastMember> = emptyList(),
     val seasonsCount: Int = 0,
     val episodesCount: Int = 0,
-    val isCollection: Boolean = false
+    val isCollection: Boolean = false,
+    val isTmdbCollection: Boolean = false,
+    val isGroupFolder: Boolean = false
 ) {
     fun displayRating(): String? {
         val r = rating ?: return null
@@ -98,6 +100,8 @@ data class MediaMetadata(
         put("seasons_count", seasonsCount)
         put("episodes_count", episodesCount)
         put("is_collection", isCollection)
+        put("is_tmdb_collection", isTmdbCollection)
+        put("is_group_folder", isGroupFolder)
         put("cast", JSONArray().apply {
             cast.forEach { c ->
                 put(JSONObject().apply {
@@ -142,7 +146,9 @@ data class MediaMetadata(
                 cast = cast,
                 seasonsCount = o.optInt("seasons_count", 0),
                 episodesCount = o.optInt("episodes_count", 0),
-                isCollection = o.optBoolean("is_collection", false)
+                isCollection = o.optBoolean("is_collection", false),
+                isTmdbCollection = o.optBoolean("is_tmdb_collection", false),
+                isGroupFolder = o.optBoolean("is_group_folder", false)
             )
         }
     }
@@ -247,9 +253,119 @@ fun RemotePosterImage(
     }
 }
 
+data class ScrapeParentContext(
+    val name: String,
+    val collectionId: Int? = null,
+    val mediaType: String = ""
+)
+
+object MediaClassifier {
+    private val audioExtensions = setOf("mp3", "m4a", "flac", "wav", "aac", "ogg", "wma", "opus")
+    private val episodePatterns = listOf(
+        Regex("""^\d{1,3}(?:\.\d+)?[.\s_-]"""),
+        Regex("""^\d{1,3}\.(?:mp4|mkv|ts|avi|mov|flv|webm|m2ts)$""", RegexOption.IGNORE_CASE),
+        Regex("""^第\s*\d+(?:\.\d+)?\s*[集话]"""),
+        Regex("""^(?:EP?|S\d+E)\d+""", RegexOption.IGNORE_CASE)
+    )
+    private val epExtractPatterns = listOf(
+        Regex("""^第\s*(\d+(?:\.\d+)?)\s*[集话]"""),
+        Regex("""^S\d+E(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE),
+        Regex("""^EP?(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE),
+        Regex("""^(\d{1,3}(?:\.\d+)?)(?:[.\s_-]|$)""")
+    )
+    private val collectionGroupExact = Regex(
+        """^(?:4k|2160p|1080p|720p|remux|blu-?ray|web-?dl|dvd(?:[-_\s]*remux)?|蓝光(?:[-_\s]*remux|原盘)?|国语\d*p?|粤语\d*p?|中字|前两部|前三部)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val collectionGroupSuffix = Regex("""[（(](真人|动漫|动画|剧场版|TV版|电影版)[)）]\s*$""")
+    private val qualityVersionRegex = Regex(
+        """(?:^|[\s（(\[【._-])(?:4k|2160p|1080p|720p|480p|hdr|dv|remux|蓝光|高码|完整\d+集|1080p版|4k版|有声剧|番外|特别篇)(?:$|[\s）)\]】._-]|版)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val completeEpsRegex = Regex("""完整\s*\d+\s*集""")
+
+    fun isAudioFile(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext.isNotEmpty() && ext != name.lowercase() && ext in audioExtensions
+    }
+
+    fun isDisplayableMedia(entry: MediaEntry, allowAudio: Boolean = false): Boolean {
+        if (entry.isDir || entry.isVideo) return true
+        return allowAudio && isAudioFile(entry.name)
+    }
+
+    fun isEpisodeFile(name: String): Boolean {
+        val t = name.trim()
+        return episodePatterns.any { it.containsMatchIn(t) }
+    }
+
+    fun episodeSortNumber(name: String): Double? {
+        val t = name.trim()
+        for (p in epExtractPatterns) {
+            val m = p.find(t) ?: continue
+            val v = m.groupValues.getOrNull(1)?.toDoubleOrNull()
+            if (v != null) return v
+        }
+        return null
+    }
+
+    fun sortEpisodes(items: List<MediaEntry>): List<MediaEntry> {
+        return items.sortedWith { a, b ->
+            if (a.isDir != b.isDir) return@sortedWith if (a.isDir) -1 else 1
+            val na = episodeSortNumber(a.name)
+            val nb = episodeSortNumber(b.name)
+            when {
+                na != null && nb != null && na != nb -> na.compareTo(nb)
+                na != null && nb == null -> -1
+                na == null && nb != null -> 1
+                else -> a.name.lowercase().compareTo(b.name.lowercase())
+            }
+        }
+    }
+
+    fun isCollectionGroupFolderName(name: String): Boolean {
+        val t = name.trim()
+        return collectionGroupExact.matches(t) || collectionGroupSuffix.containsMatchIn(t)
+    }
+
+    fun collectionGroupLabel(name: String): String {
+        val t = name.trim()
+        val m = collectionGroupSuffix.find(t)
+        return m?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: t
+    }
+
+    fun isQualityVersionFolderName(name: String): Boolean =
+        qualityVersionRegex.containsMatchIn(name.trim())
+
+    fun qualityVersionLabel(name: String): String {
+        val t = name.trim()
+        if (t.contains("有声剧")) return "有声剧"
+        val upper = t.uppercase()
+        val tags = mutableListOf<String>()
+        when {
+            upper.contains("4K") || upper.contains("2160P") -> tags.add("4K")
+            upper.contains("1080P") -> tags.add("1080P")
+            upper.contains("720P") -> tags.add("720P")
+        }
+        if (upper.contains("REMUX")) tags.add("REMUX")
+        completeEpsRegex.find(t)?.value?.let { tags.add(it) }
+        return if (tags.isEmpty()) t else tags.joinToString(" ")
+    }
+
+    fun qualityVersionPriority(name: String): Int {
+        val upper = name.uppercase()
+        if (name.contains("有声剧") || name.contains("花絮")) return 90
+        if (upper.contains("4K") || upper.contains("2160P")) return 10
+        if (name.contains("完整") && upper.contains("1080P")) return 20
+        if (upper.contains("1080P")) return 30
+        if (upper.contains("720P")) return 40
+        return 50
+    }
+}
+
 class MediaMetadataManager private constructor(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cacheFile = File(appContext.filesDir, "media_meta_cache_v3.json")
+    private val cacheFile = File(appContext.filesDir, "media_meta_cache_v4.json")
     private val inFlight = java.util.Collections.synchronizedSet(HashSet<String>())
     private val semaphore = Semaphore(4)
 
@@ -272,13 +388,23 @@ class MediaMetadataManager private constructor(private val appContext: Context) 
 
     fun getMetadata(path: String): MediaMetadata? = _metadataMap.value[normalizePath(path)]
 
-    fun scrapeEntriesAsync(entries: List<MediaEntry>, repository: MediaLibraryRepository, force: Boolean = false) {
+    fun scrapeEntriesAsync(
+        entries: List<MediaEntry>,
+        repository: MediaLibraryRepository,
+        force: Boolean = false,
+        parentContext: ScrapeParentContext? = null
+    ) {
         scope.launch {
-            scrapeEntries(entries, repository, force)
+            scrapeEntries(entries, repository, force, parentContext)
         }
     }
 
-    suspend fun scrapeEntries(entries: List<MediaEntry>, repository: MediaLibraryRepository, force: Boolean = false) {
+    suspend fun scrapeEntries(
+        entries: List<MediaEntry>,
+        repository: MediaLibraryRepository,
+        force: Boolean = false,
+        parentContext: ScrapeParentContext? = null
+    ) {
         val sync = CloudSyncManager.get(appContext)
         val syncState = sync.state.value
         val token = sync.bearerToken()
@@ -287,6 +413,10 @@ class MediaMetadataManager private constructor(private val appContext: Context) 
         val current = _metadataMap.value
         val targets = entries.filter { entry ->
             if (!entry.isDir && !entry.isVideo) return@filter false
+            if (parentContext?.mediaType == "tv") {
+                if (!entry.isDir || MediaClassifier.isQualityVersionFolderName(entry.name)) return@filter false
+            }
+            if (!entry.isDir && MediaClassifier.isEpisodeFile(entry.name)) return@filter false
             val norm = normalizePath(entry.path)
             if (inFlight.contains(norm)) return@filter false
             if (force) return@filter true
@@ -304,7 +434,7 @@ class MediaMetadataManager private constructor(private val appContext: Context) 
             targets.map { entry ->
                 scope.async {
                     semaphore.withPermit {
-                        scrapeSingle(entry, repository, syncState.serverUrl, token, syncState.mediaOverrides, force)
+                        scrapeSingle(entry, repository, syncState.serverUrl, token, syncState.mediaOverrides, force, parentContext)
                     }
                 }
             }.awaitAll()
@@ -320,7 +450,8 @@ class MediaMetadataManager private constructor(private val appContext: Context) 
         serverUrl: String,
         token: String,
         overrides: Map<String, MediaOverride>,
-        force: Boolean
+        force: Boolean,
+        parentContext: ScrapeParentContext?
     ) {
         val norm = normalizePath(entry.path)
         if (!inFlight.add(norm)) return
@@ -340,8 +471,16 @@ class MediaMetadataManager private constructor(private val appContext: Context) 
 
             val body = JSONObject().apply {
                 put("name", entry.name)
+                put("is_dir", entry.isDir)
                 put("children", JSONArray(childNames))
                 put("force", force)
+                if (parentContext != null) {
+                    put("parent_name", parentContext.name)
+                    put("parent_type", parentContext.mediaType)
+                    if (parentContext.collectionId != null && parentContext.collectionId > 0) {
+                        put("parent_collection_id", parentContext.collectionId)
+                    }
+                }
                 overrides[norm]?.let { ov ->
                     put("override", JSONObject().put("media_type", ov.mediaType).put("tmdb_id", ov.tmdbId))
                 }

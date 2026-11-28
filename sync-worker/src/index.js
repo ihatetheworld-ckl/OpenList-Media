@@ -384,8 +384,28 @@ const IMG_SIZE_RE = /^(?:w185|w300|w342|w500|w780|w1280|original)$/;
 const IMG_FILE_RE = /^[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i;
 const IGNORE_EXT_RE = /\.(?:txt|nfo|srt|ass|ssa|sub|sup|idx|7z|zip|rar|jpg|jpeg|png|webp|pdf|url|html|md|ds_store)$/i;
 const VIDEO_EXT_RE = /\.(?:mkv|mp4|avi|mov|ts|m2ts|wmv|flv|webm|rmvb|iso)$/i;
-const TRASH_WRAPPER_RE = /^(?:4k|2160p|1080p|720p|sdr|hdr|dv|dovi|remux|blu-?ray|web-?dl|dvd(?:[-_\s]*remux)?|蓝光(?:remux)?|国语\d*p?|粤语\d*p?|中字|第一部|第二部|第三部|第四部|前两部|fl\s*\d+|花絮|预告|测试|sample|trailer|\d{1,3}|第\s*\d+\s*[集话]|e\d+|s\d+e\d+)$/i;
-const TECH_CUTOFF_RE = /(?:^|[\s.（(\[【._-])(?:2160p|1080p|720p|4k|uhd|hdr10\+?|hdr|dv|sdr|dovi|dolby|blu-?ray|remux|hevc|h\.?265|x265|avc|h\.?264|x264|10bit|8bit|60fps|60帧|臻彩|dts(?:-?hd)?|truehd|atmos|aac|ddp\d|imax|web-?dl|dvd|hdrip|bdrip|bd1080p|人工中字|蓝光|原盘|国英|国音|国粤|普川|央视|国语|粤语|未删减|内封|外挂|特效字幕|杜比|高码率|超清|超分|稀有高清|年糕|珍藏版|收藏版|已更新|全\d+[集部话]|完整\d+集|\d+帧率|\d+\s*部|主演同名|有声剧)(?=$|[\s.）)\]】._-]|[\u4e00-\u9fff0-9])/i;
+const CATEGORY_PREFIX_RE = /^\s*(?:【|\[|\()\s*(剧集|电影|动漫|动画|纪录片|综艺|真人|特摄|国漫|日漫|美剧|韩剧|港剧)\s*(?:】|\]|\))\s*/i;
+const ORDINAL_PREFIX_RE = /^(?:第\s*([一二三四五六七八九十\d]+)\s*[部季]|(?:FL|PART|PT|VOL)\s*[-._]?\s*(\d+))(?=$|[\s.）)\]】._-]|国|粤|中|4K|1080|2160|HD|BD|UHD)/i;
+const GROUP_FOLDER_RE = /^(?:4k|2160p|1080p|720p|480p|sdr|hdr|dv|dovi|remux|blu-?ray|web-?dl|dvd(?:[-_\s]*remux)?|蓝光(?:[-_\s]*remux|原盘)?|国语\d*p?|粤语\d*p?|中字|前两部|前三部|花絮|预告|有声剧|舞台剧|测试|sample|trailer)$/i;
+const EPISODE_FILE_RE = /^(?:(?:\d{1,3}(?:\.\d+)?)(?:[.\s_-]|$)|第\s*\d+(?:\.\d+)?\s*[集话]|(?:EP?|S\d+E)\d+)/i;
+const FRANCHISE_PREFIX_RE = /^(?:(?:美版|初代|新|真[·.]?)?假面骑士|奥特曼|超级战队|名侦探柯南|哆啦A梦|蜡笔小新|海贼王|火影忍者|龙珠|机动战士高达)/;
+const TRASH_WRAPPER_RE = /^(?:4k|2160p|1080p|720p|480p|sdr|hdr|dv|dovi|remux|blu-?ray|web-?dl|dvd(?:[-_\s]*remux)?|蓝光(?:[-_\s]*remux|原盘)?|国语\d*p?|粤语\d*p?|中字|第一部|第二部|第三部|第四部|前两部|前三部|fl\s*\d+|花絮|预告|有声剧|舞台剧|测试|sample|trailer|\d{1,3}|第\s*\d+(?:\.\d+)?\s*[集话]|e\d+|s\d+e\d+)$/i;
+const TECH_CUTOFF_RE = /(?:^|[\s.（(\[【._-])(?:2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|sdr|dovi|dolby|blu-?ray|remux|hevc|h\.?265|x265|avc|h\.?264|x264|10bit|8bit|60fps|60帧|臻彩|dts(?:-?hd)?|truehd|atmos|aac|ddp\d|imax|web-?dl|dvd|hdrip|bdrip|bd1080p|hd1080p|proper|repack|hd高清修复|高清修复|高码版|高码|蓝光原盘|多音轨|双音轨|双语|完整版|人工中字|蓝光|原盘|国英|国音|国粤|普川|央视|国语|粤语|未删减|内封|外挂|特效字幕|杜比|高码率|超清|超分|稀有高清|年糕|珍藏版|收藏版|已更新|全\d+[集部话]|完整\d+集|\d+帧率|\d+\s*部|主演同名|有声剧|\d+(?:\.\d+)?\s*[TGM]B|(?:19|20)\d{2}\s*[-~～]\s*(?:19|20)\d{2})(?=$|[\s.）)\]】._-]|[\u4e00-\u9fff0-9])/i;
+
+function parseOrdinalNumber(token) {
+  if (!token) return null;
+  const trimmed = String(token).trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return n >= 1 && n <= 20 ? n : null;
+  }
+  const map = { "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10 };
+  if (map[trimmed]) return map[trimmed];
+  if (trimmed.startsWith("十") && trimmed.length === 2 && map[trimmed[1]]) {
+    return 10 + map[trimmed[1]];
+  }
+  return null;
+}
 
 function proxyImgPath(tmdbPath, size) {
   if (typeof tmdbPath !== "string" || !tmdbPath) return "";
@@ -411,31 +431,69 @@ function extractEmbeddedIds(texts) {
 }
 
 function cleanMediaTitle(raw) {
-  if (typeof raw !== "string") return { query: "", year: null, hasObfuscationMarker: false, isIgnored: true };
+  const emptyRes = (overrides = {}) => ({
+    query: "",
+    year: null,
+    hasObfuscationMarker: false,
+    isIgnored: true,
+    preferTvHint: false,
+    isOrdinalWrapper: false,
+    ordinalNum: null,
+    isGroupFolder: false,
+    cjkPart: "",
+    enPart: "",
+    ...overrides,
+  });
+
+  if (typeof raw !== "string") return emptyRes();
   const trimmed = raw.trim();
-  if (!trimmed || IGNORE_EXT_RE.test(trimmed)) {
-    return { query: "", year: null, hasObfuscationMarker: false, isIgnored: true };
-  }
-  if (/有声剧|花絮|预告|测试|^sample$|^trailer$/i.test(trimmed)) {
-    return { query: "", year: null, hasObfuscationMarker: false, isIgnored: true };
-  }
+  if (!trimmed || IGNORE_EXT_RE.test(trimmed)) return emptyRes();
+  if (/有声剧|花絮|预告|舞台剧|测试|^sample$|^trailer$/i.test(trimmed)) return emptyRes();
+
+  const preferTvHint = /(?:【|\[|\()\s*(?:剧集|动漫|动画|日漫|美剧|韩剧|港剧)\s*(?:】|\]|\))|全\d+集|完整\d+集|第\s*\d+(?:\.\d+)?\s*[集话]|S\d+E\d+/i.test(trimmed);
 
   let s = trimmed.replace(VIDEO_EXT_RE, "");
-  if (TRASH_WRAPPER_RE.test(s.trim())) {
-    return { query: "", year: null, hasObfuscationMarker: false, isIgnored: true };
+
+  // Extract plausible release year BEFORE stripping (skip year ranges like "1971-2023")
+  let year = null;
+  const hasYearRange = /(?:19|20)\d{2}\s*[-~～]\s*(?:19|20)\d{2}/.test(s);
+  if (!hasYearRange) {
+    const years = [...s.matchAll(/(?:^|[\s.（(\[【._-])((?:19|20)\d{2})(?=$|[\s.）)\]】._-])/g)];
+    if (years.length > 0) {
+      year = Number(years[years.length - 1][1]);
+    }
+  }
+
+  // Strip leading category tags like "【剧集】" or "[动漫]" cleanly instead of keeping them as title
+  while (CATEGORY_PREFIX_RE.test(s)) {
+    s = s.replace(CATEGORY_PREFIX_RE, "");
+  }
+
+  // Ordinal wrappers such as "第一部 国英双音轨...", "FL 2 国音..."
+  const ordMatch = s.trim().match(ORDINAL_PREFIX_RE);
+  if (ordMatch) {
+    const ordNum = parseOrdinalNumber(ordMatch[1] || ordMatch[2]);
+    return emptyRes({
+      year,
+      preferTvHint,
+      isOrdinalWrapper: true,
+      ordinalNum: ordNum,
+    });
+  }
+
+  if (GROUP_FOLDER_RE.test(s.trim()) || TRASH_WRAPPER_RE.test(s.trim())) {
+    return emptyRes({ year, preferTvHint, isGroupFolder: true });
   }
 
   // Convert circled numbers ①..⑨ & ⓪
   const circled = { "①": "1", "②": "2", "③": "3", "④": "4", "⑤": "5", "⑥": "6", "⑦": "7", "⑧": "8", "⑨": "9", "⓪": "0" };
   s = s.replace(/[①②③④⑤⑥⑦⑧⑨⓪]/g, (ch) => circled[ch] || ch);
 
-  // Extract plausible release year
-  let year = null;
-  const years = [...s.matchAll(/(?:^|[\s.（(\[【._-])((?:19|20)\d{2})(?=$|[\s.）)\]】._-])/g)];
-  if (years.length > 0) {
-    year = Number(years[years.length - 1][1]);
-  }
+  // Strip inline restoration/audio parentheticals like "(HD高清修复)", "(国粤双语)", "(未删减)"
+  s = s.replace(/[（(]\s*(?:HD)?(?:高清修复|超分修复|蓝光修复|4K修复|修复版|国粤双语|国英双语|国语中字|未删减|完整版|真人|动漫|动画)\s*[）)]/gi, " ");
 
+  // Strip leading numbered index like "02.浪客剑心..." when followed by a title
+  s = s.replace(/^\d{1,2}[.\s、_-]+(?=[\u4e00-\u9fffA-Za-z])/, "");
   // Strip leading single-letter index ("A 奥D噻", "X 辛德勒...", "I 欢E来龙餐馆")
   s = s.replace(/^[A-Za-z]\s+(?=[\u4e00-\u9fffA-Za-z0-9《【])/, "");
   // Strip emojis and obfuscation punctuation
@@ -455,14 +513,22 @@ function cleanMediaTitle(raw) {
     /([\u4e00-\u9fff][a-zA-Z]\.){2,}/.test(trimmed) ||
     /寒\s*占\s*戈|落\s*肖\s*嘿|爆\s*F|奥\s*D\s*噻|空\s*\.\s*Q|悾\s*\.\s*抢|误\s*-?\s*S|曼\s*D/.test(trimmed);
 
-  // Prefer explicit title inside 《...》 or 【...】 when followed by technical suffixes
+  // Prefer explicit title inside 《...》 or standalone 【...】 followed only by tech/year
   const bookMatch = s.match(/《([^》]{2,})》/);
   if (bookMatch) {
     s = bookMatch[1];
   } else {
-    const bracketMatch = s.match(/^[\s]*【([^】]{2,})】/);
+    const bracketMatch = s.match(/^\s*【([^】]{2,})】(.*)$/);
     if (bracketMatch) {
-      s = bracketMatch[1];
+      const inside = bracketMatch[1].trim();
+      const rest = (bracketMatch[2] || "").trim();
+      const insideIsTag = /^(?:剧集|电影|动漫|动画|纪录片|综艺|超清|4K|1080P|蓝光|原盘|国语|粤语|未删减)/i.test(inside);
+      const restStartsTechOrEmpty = !rest || TECH_CUTOFF_RE.test(" " + rest) || /^(?:19|20)\d{2}(?:$|[\s._-])/.test(rest);
+      if (!insideIsTag && restStartsTechOrEmpty) {
+        s = inside;
+      } else if (insideIsTag && rest) {
+        s = rest;
+      }
     }
   }
 
@@ -471,8 +537,7 @@ function cleanMediaTitle(raw) {
   const techMatch = s.match(TECH_CUTOFF_RE);
   if (techMatch && typeof techMatch.index === "number") {
     if (techMatch.index === 0) {
-      // Name starts directly with technical/quality tags like "4K HDR 高码率.mkv"
-      return { query: "", year, hasObfuscationMarker: false, isIgnored: true };
+      return emptyRes({ year, preferTvHint, isGroupFolder: true });
     }
     if (techMatch.index >= 2) {
       cutIdx = Math.min(cutIdx, techMatch.index);
@@ -486,15 +551,60 @@ function cleanMediaTitle(raw) {
   }
   s = s.slice(0, cutIdx);
 
-  // Remove remaining brackets, dots, underscores, trailing collection/range qualifiers (repeatedly)
-  s = s.replace(/[\u300A\u300B\[\]()（）【】._]+/g, " ");
-  for (let i = 0; i < 3; i++) {
-    s = s.replace(/(?:三部曲合集|三部曲|电影合集|两部合集|电影全集|系列合集|系列|合集|全集|珍藏版|收藏版|托比版|1-\d+|全\d+部|20\d{2}|19\d{2})\s*$/gi, " ");
-    s = s.replace(/[-–—:：&]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  // Preserve bilingual CJK + dot/space + English split BEFORE flattening all dots (for movies like "赌侠2上海滩赌圣.God.of.Gamblers.III")
+  let cjkPart = "";
+  let enPart = "";
+  const preClean = s.replace(/[\u300A\u300B\[\]()（）【】_]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  const biMatch = preClean.match(/^([\u4e00-\u9fff][\u4e00-\u9fff0-9：:·\s\-]{0,30}?)\s*[.\s]+\s*([A-Za-z][A-Za-z0-9'.\s&:-]{3,})$/);
+  if (biMatch) {
+    const cRaw = biMatch[1].replace(/\.+/g, " ").replace(/\s{2,}/g, " ").trim();
+    const eRaw = biMatch[2].replace(/\.+/g, " ").replace(/\s{2,}/g, " ").trim();
+    if (!FRANCHISE_PREFIX_RE.test(cRaw) && /[A-Za-z]{3,}/.test(eRaw)) {
+      cjkPart = cRaw;
+      enPart = eRaw;
+    }
   }
 
-  const isIgnored = !s || s.length < 2 || /^(?:TXT|MP4|MKV|ISO|TEST|SAMPLE|HDR|SDR|DV|DVS|4K|1080P|2160P|DVD|REMUX)$/i.test(s);
-  return { query: s, year, hasObfuscationMarker, isIgnored };
+  // Strip capacity qualifiers ("（1.2T）", "66.1G") and year ranges ("1971-2023") BEFORE dot/space flattening
+  s = s.replace(/[（(\[]?\s*\d+(?:\.\d+)?\s*[TGM]B?\s*[）)\]]?/gi, " ");
+  s = s.replace(/(?:19|20)\d{2}\s*[-~～]\s*(?:19|20)\d{2}/g, " ");
+  // Remove remaining brackets, dots, underscores, trailing collection/range/size qualifiers (repeatedly)
+  s = s.replace(/[\u300A\u300B\[\]()（）【】._]+/g, " ");
+  for (let i = 0; i < 4; i++) {
+    s = s.replace(/(?:三部曲合集|三部曲|电影合集|两部合集|电影全集|系列合集|系列|合集|全集|珍藏版|收藏版|托比版|1-\d+|全\d+部|(?:19|20)\d{2})\s*$/gi, " ");
+    s = s.replace(/[-–—:：&·]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  }
+  if (cjkPart) {
+    cjkPart = cjkPart.replace(/(?:三部曲合集|三部曲|电影合集|两部合集|电影全集|系列合集|系列|合集|全集|珍藏版|收藏版|托比版|1-\d+|全\d+部|20\d{2}|19\d{2})\s*$/gi, " ")
+      .replace(/[-–—:：&·]+/g, " ")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
+  // Also check cleaned result against ordinal/trash wrappers (e.g. "2160p" or "第一部")
+  const postOrd = s.match(ORDINAL_PREFIX_RE);
+  if (postOrd) {
+    const ordNum = parseOrdinalNumber(postOrd[1] || postOrd[2]);
+    return emptyRes({ year, preferTvHint, isOrdinalWrapper: true, ordinalNum: ordNum });
+  }
+  const isIgnored =
+    !s ||
+    s.length < 2 ||
+    GROUP_FOLDER_RE.test(s) ||
+    /^(?:TXT|MP4|MKV|ISO|TEST|SAMPLE|HDR|SDR|DV|DVS|4K|1080P|2160P|DVD|REMUX|PROPER|本篇|外传|特别篇|有声剧)$/i.test(s);
+
+  return {
+    query: s,
+    year,
+    hasObfuscationMarker,
+    isIgnored,
+    preferTvHint,
+    isOrdinalWrapper: false,
+    ordinalNum: null,
+    isGroupFolder: GROUP_FOLDER_RE.test(s),
+    cjkPart,
+    enPart,
+  };
 }
 
 function detectPersonAnthology(rawName) {
@@ -504,7 +614,8 @@ function detectPersonAnthology(rawName) {
 }
 
 function deobfuscateRule(name, children) {
-  const raw = [name, ...(Array.isArray(children) ? children : [])].join(" ");
+  const nameStr = String(name || "");
+  const cleanedName = cleanMediaTitle(nameStr);
   const rules = [
     { re: /寒\s*[E战]\s*1994|寒\s*占\s*戈.*(?:1994|①⑨⑨④)/i, title: "寒战1994", year: 2026, coll: false },
     { re: /空\s*\.?\s*Q|悾\s*\.?\s*抢/i, title: "空枪", year: 2026, coll: false },
@@ -515,7 +626,14 @@ function deobfuscateRule(name, children) {
     { re: /Zzx（2026）|Zzx\s*\(2026\)/i, title: "蜘蛛侠：崭新之日", year: 2026, coll: false },
   ];
   for (const r of rules) {
-    if (r.re.test(raw)) return r;
+    if (r.re.test(nameStr)) return r;
+  }
+  // Only scan children if the folder's own name is obfuscated or ignored (never override a clear parent like "L 罗小黑战记")
+  if (cleanedName.hasObfuscationMarker || cleanedName.isIgnored) {
+    const childJoined = (Array.isArray(children) ? children : []).join(" ");
+    for (const r of rules) {
+      if (r.re.test(childJoined)) return r;
+    }
   }
   return null;
 }
@@ -550,26 +668,39 @@ function titleSimilarity(query, titles) {
   return best;
 }
 
-function scoreTmdbCandidate(item, query, queryYear) {
+function scoreTmdbCandidate(item, query, queryYear, preferTv = false) {
   if (!item || (item.media_type !== "movie" && item.media_type !== "tv")) return -1;
   const dateStr = item.release_date || item.first_air_date || "";
   const itemYear = dateStr.length >= 4 ? Number(dateStr.slice(0, 4)) : null;
 
   // Reject empty junk / calibration disc TMDB entries
-  const fullTitle = `${item.title || ""} ${item.original_title || ""} ${item.name || ""}`;
+  const fullTitle = `${item.title || ""} ${item.original_title || ""} ${item.name || ""} ${item.original_name || ""}`;
   if (/Calibration Disc/i.test(fullTitle)) return -1;
   if ((item.vote_count || 0) === 0 && (!item.overview || !itemYear)) return -1;
 
+  // Guard franchise queries: Kamen Rider / Masked Rider queries must match related entry
+  if (/假面骑士|kamen rider|masked rider/i.test(query)) {
+    if (!/假面骑士|kamen\s*rider|masked\s*rider|仮面ライダー/i.test(fullTitle)) return -1;
+  }
+
   // Hard year gate when query year is known and candidate has a year
-  if (queryYear && itemYear && Math.abs(itemYear - queryYear) > 2) return -1;
+  const sim = titleSimilarity(query, [item.title, item.name, item.original_title, item.original_name]);
+  if (queryYear && itemYear) {
+    const diff = Math.abs(itemYear - queryYear);
+    if (diff > 2) return -1;
+    if (diff === 2 && sim < 0.75) return -1;
+  }
 
   // Hard title relevance gate
-  const sim = titleSimilarity(query, [item.title, item.name, item.original_title, item.original_name]);
   if (sim < 0.45) return -1;
 
   let score = sim * 55;
   if (item.poster_path) score += 25;
   if (item.overview) score += 10;
+  if (preferTv) {
+    if (item.media_type === "tv") score += 24;
+    else score -= 8;
+  }
   if (queryYear && itemYear) {
     score += itemYear === queryYear ? 45 : 15;
   }
@@ -578,53 +709,128 @@ function scoreTmdbCandidate(item, query, queryYear) {
   return score;
 }
 
-function buildScrapeCandidates(name, children) {
+function buildScrapeCandidates(name, children, isDir = true) {
   const candidates = [];
   const seen = new Set();
-  const push = (query, year) => {
+  const push = (query, year, preferTv = false) => {
     const q = (query || "").trim();
     if (!q || q.length < 2) return;
     if (/^\d+$/.test(q)) return;
-    const key = `${q.toLowerCase()}|${year || ""}`;
+    const key = `${q.toLowerCase()}|${year || ""}|${preferTv ? 1 : 0}`;
     if (seen.has(key)) return;
     seen.add(key);
-    candidates.push({ query: q, year: year || null });
+    candidates.push({ query: q, year: year || null, preferTv: Boolean(preferTv) });
   };
 
   const nameStr = String(name || "");
-  const isCollection = /合集|全集|系列|三部曲|电影合集|两部合集|全\d+部|1-\d+/.test(nameStr);
+  const isCollection = Boolean(isDir) && /合集|全集|系列|三部曲|电影合集|两部合集|全\d+部|1-\d+/.test(nameStr);
   const mainCleaned = cleanMediaTitle(nameStr);
   const childList = Array.isArray(children) ? children.slice(0, 12) : [];
 
-  if (!mainCleaned.isIgnored && !mainCleaned.hasObfuscationMarker) {
-    const cjkMatch = mainCleaned.query.match(/([\u4e00-\u9fff][\u4e00-\u9fff0-9\s]{1,})/);
-    const latinMatch = mainCleaned.query.match(/([A-Za-z][A-Za-z0-9\s'&:,-]{2,})/);
-    if (isCollection || !/[A-Za-z]{3,}/.test(mainCleaned.query)) {
-      push(mainCleaned.query, mainCleaned.year);
-      if (cjkMatch) push(cjkMatch[1], mainCleaned.year);
+  // Detect whether children clearly look like TV episodes
+  const episodeChildrenCount = childList.filter((ch) => typeof ch === "string" && EPISODE_FILE_RE.test(ch.trim())).length;
+  const preferTvOverall = mainCleaned.preferTvHint || episodeChildrenCount >= 3;
+
+  // Handle franchise items like "假面骑士 Drive", "假面骑士AgitΩ", "初代假面骑士 本篇", "美版假面骑士 Black Rx"
+  if (FRANCHISE_PREFIX_RE.test(nameStr.trim()) || FRANCHISE_PREFIX_RE.test(mainCleaned.query)) {
+    const rawQ = (mainCleaned.query || nameStr).trim();
+    if (/初代\s*假面骑士/.test(nameStr)) {
+      push("假面骑士", 1971, true);
+      push("Kamen Rider", 1971, true);
+    } else if (/美版\s*假面骑士\s*Black\s*Rx/i.test(nameStr)) {
+      push("Masked Rider", 1995, true);
+      push("Saban's Masked Rider", 1995, true);
+    } else {
+      const subMatch = rawQ.match(/假面骑士\s*(.+)$/);
+      if (subMatch) {
+        let sub = subMatch[1].replace(/Ω/g, "o").replace(/[·._-]+/g, " ").trim();
+        const isMovie = /剧场版|电影|真|序章/.test(nameStr);
+        const tvFlag = !isMovie;
+        const krZhMap = {
+          agito: "亚极陀",
+          kuuga: "空我",
+          ryuki: "龙骑",
+          faiz: "555",
+          blade: "剑",
+          hibiki: "响鬼",
+          kabuto: "甲斗",
+          kiva: "月骑",
+          ooo: "欧兹",
+          ghost: "灵骑",
+          "ex aid": "艾克赛德",
+          build: "创骑",
+          "zi o": "时王",
+          "zero one": "零一",
+          saber: "圣刃",
+          revice: "利维斯",
+          geats: "极狐",
+          gotchard: "歌查德",
+        };
+        const zhAlias = krZhMap[sub.toLowerCase()];
+        if (zhAlias) push(`假面骑士${zhAlias}`, mainCleaned.year, tvFlag);
+        push(`假面骑士${sub.replace(/\s+/g, "")}`, mainCleaned.year, tvFlag);
+        push(`假面骑士 ${sub}`, mainCleaned.year, tvFlag);
+        if (/^[A-Za-z0-9\s-]+$/.test(sub)) {
+          push(`Kamen Rider ${sub}`, mainCleaned.year, tvFlag);
+        }
+      } else {
+        push(rawQ, mainCleaned.year, isCollection || preferTvOverall);
+      }
     }
-    if (latinMatch) push(latinMatch[1], mainCleaned.year);
+    return { candidates: candidates.slice(0, 6), isCollection, mainCleaned, isGroupFolder: false, preferTvOverall };
   }
 
+  // Main title candidates
+  if (!mainCleaned.isIgnored && !mainCleaned.hasObfuscationMarker) {
+    if (mainCleaned.cjkPart) {
+      push(mainCleaned.cjkPart, mainCleaned.year, preferTvOverall);
+    }
+    if (mainCleaned.enPart) {
+      const akaParts = mainCleaned.enPart.split(/\bAKA\b/i).map((x) => x.trim()).filter(Boolean);
+      if (akaParts.length > 1) {
+        push(akaParts[akaParts.length - 1], mainCleaned.year, preferTvOverall);
+      }
+      push(akaParts[0] || mainCleaned.enPart, mainCleaned.year, preferTvOverall);
+    }
+    push(mainCleaned.query, mainCleaned.year, preferTvOverall);
+    if (/[\u4e00-\u9fff]\s*1$/.test(mainCleaned.query)) {
+      push(mainCleaned.query.replace(/\s*1$/, ""), mainCleaned.year, preferTvOverall);
+    }
+  }
+
+  // Inspect children ONLY when the folder is a single-item container (not a multi-movie grouping folder like DVD-REMUX / 蓝光REMUX / 前两部)
+  const nonIgnoredChildren = [];
   for (const ch of childList) {
     if (typeof ch !== "string") continue;
-    if (/^第\s*\d+\s*[集话]|^E\d+|^S\d+E\d+/i.test(ch.trim())) continue;
-    const cleaned = cleanMediaTitle(ch);
-    if (cleaned.isIgnored) continue;
-    const enMatch = cleaned.query.match(/([A-Za-z][A-Za-z0-9\s'&:,-]{2,})/);
-    if (enMatch && /[A-Za-z]{3,}/.test(enMatch[1])) {
-      push(enMatch[1], cleaned.year);
-    }
-    if (!cleaned.hasObfuscationMarker) {
-      push(cleaned.query, cleaned.year);
+    if (EPISODE_FILE_RE.test(ch.trim())) continue;
+    const c = cleanMediaTitle(ch);
+    if (!c.isIgnored) nonIgnoredChildren.push(c);
+  }
+
+  const isMultiMovieGroupFolder =
+    Boolean(isDir) &&
+    (mainCleaned.isGroupFolder || (mainCleaned.isIgnored && !mainCleaned.isOrdinalWrapper)) &&
+    nonIgnoredChildren.length >= 2;
+
+  if (!isMultiMovieGroupFolder && (mainCleaned.isIgnored || mainCleaned.hasObfuscationMarker)) {
+    for (const c of nonIgnoredChildren) {
+      if (c.hasObfuscationMarker) continue;
+      if (c.cjkPart) push(c.cjkPart, c.year, preferTvOverall || c.preferTvHint);
+      if (c.enPart) {
+        const akaParts = c.enPart.split(/\bAKA\b/i).map((x) => x.trim()).filter(Boolean);
+        push(akaParts[akaParts.length - 1] || c.enPart, c.year, preferTvOverall || c.preferTvHint);
+      }
+      push(c.query, c.year, preferTvOverall || c.preferTvHint);
     }
   }
 
-  if (!mainCleaned.isIgnored && !mainCleaned.hasObfuscationMarker) {
-    push(mainCleaned.query, mainCleaned.year);
-  }
-
-  return { candidates: candidates.slice(0, 6), isCollection, mainCleaned };
+  return {
+    candidates: candidates.slice(0, 6),
+    isCollection,
+    mainCleaned,
+    isGroupFolder: isMultiMovieGroupFolder,
+    preferTvOverall,
+  };
 }
 
 async function tmdbFetchJson(env, pathWithQuery) {
@@ -644,16 +850,31 @@ async function tmdbFetchJson(env, pathWithQuery) {
   return await resp.json();
 }
 
-async function searchTmdbBest(env, query, year, preferFirstPart = false) {
-  let data = await tmdbFetchJson(
+async function searchTmdbBest(env, query, year, preferFirstPart = false, preferTv = false) {
+  const data = await tmdbFetchJson(
     env,
     `/search/multi?query=${encodeURIComponent(query)}&language=zh-CN&include_adult=false`
   );
   let rows = (data.results || []).filter((r) => r.media_type === "movie" || r.media_type === "tv");
+
+  if (preferTv) {
+    try {
+      const tvData = await tmdbFetchJson(
+        env,
+        `/search/tv?query=${encodeURIComponent(query)}&language=zh-CN&include_adult=false`
+      );
+      const seenTvIds = new Set(rows.filter((r) => r.media_type === "tv").map((r) => r.id));
+      const tvRows = (tvData.results || [])
+        .filter((r) => !seenTvIds.has(r.id))
+        .map((r) => ({ ...r, media_type: "tv" }));
+      rows = [...tvRows, ...rows];
+    } catch {}
+  }
+
   if (rows.length === 0) return null;
 
-  let scored = rows
-    .map((r) => ({ item: r, score: scoreTmdbCandidate(r, query, year) }))
+  const scored = rows
+    .map((r) => ({ item: r, score: scoreTmdbCandidate(r, query, year, preferTv) }))
     .filter((x) => x.score >= 0);
 
   if (scored.length === 0) return null;
@@ -669,6 +890,24 @@ async function searchTmdbBest(env, query, year, preferFirstPart = false) {
 
   const best = scored[0].item;
   return { media_type: best.media_type, tmdb_id: best.id };
+}
+
+async function fetchCollectionPartsCached(env, collectionId) {
+  const id = Number(collectionId);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const cacheKey = `collparts:v1:${id}`;
+  const cached = await getCachedMetaJson(env, cacheKey, META_HIT_TTL_SECONDS);
+  if (cached && Array.isArray(cached.parts)) return cached.parts;
+  try {
+    const detail = await tmdbFetchJson(env, `/collection/${id}?language=zh-CN`);
+    const parts = Array.isArray(detail.parts)
+      ? [...detail.parts].sort((a, b) => (a.release_date || "9999-99-99").localeCompare(b.release_date || "9999-99-99"))
+      : [];
+    await setCachedMetaJson(env, cacheKey, { parts });
+    return parts;
+  } catch {
+    return null;
+  }
 }
 
 async function searchCollectionFromTmdb(env, franchiseName, originalDisplayTitle) {
@@ -720,6 +959,8 @@ async function searchCollectionFromTmdb(env, franchiseName, originalDisplayTitle
       seasons_count: 0,
       episodes_count: parts.length,
       is_collection: true,
+      is_tmdb_collection: true,
+      is_group_folder: false,
     };
   }
   return null;
@@ -767,6 +1008,8 @@ async function searchPersonAnthology(env, personName, rawDirName, hashSeedHex) {
     seasons_count: 0,
     episodes_count: creditsCast.length || pool.length,
     is_collection: true,
+    is_tmdb_collection: false,
+    is_group_folder: false,
   };
 }
 
@@ -956,9 +1199,37 @@ async function handleMetaScrape(request, env) {
     return json({ matched: false });
   }
 
-  const sig = `${name}|${children.join("|")}`;
+  const isDir = typeof body.is_dir === "boolean" ? body.is_dir : !VIDEO_EXT_RE.test(name);
+  const parentName = typeof body.parent_name === "string" ? body.parent_name.trim() : "";
+  const parentCollectionId = Number.isInteger(Number(body.parent_collection_id)) && Number(body.parent_collection_id) > 0
+    ? Number(body.parent_collection_id)
+    : 0;
+  const parentType = typeof body.parent_type === "string" ? body.parent_type.trim().toLowerCase() : "";
+
+  // Fast-path guards before cache/network
+  const strippedName = name.replace(VIDEO_EXT_RE, "").trim();
+  if (parentType === "tv") {
+    if (!isDir || EPISODE_FILE_RE.test(name)) {
+      return json({ matched: false, is_collection: false, is_group_folder: false, skipped_episode: true });
+    }
+    if (GROUP_FOLDER_RE.test(strippedName) || /(?:1080p版|4k版|完整\d+集|有声剧|花絮|番外)/i.test(strippedName)) {
+      return json({ matched: false, is_collection: false, is_group_folder: true });
+    }
+  }
+  if (!isDir && EPISODE_FILE_RE.test(name)) {
+    return json({ matched: false, is_collection: false, is_group_folder: false, skipped_episode: true });
+  }
+  if (
+    parentType === "collection" &&
+    isDir &&
+    (GROUP_FOLDER_RE.test(strippedName) || /[（(](?:真人|动漫|动画|剧场版|TV版|电影版)[)）]\s*$/i.test(strippedName))
+  ) {
+    return json({ matched: false, is_collection: true, is_group_folder: true });
+  }
+
+  const sig = `${name}|${isDir ? 1 : 0}|${parentType}|${parentCollectionId}|${parentName}|${children.join("|")}`;
   const sigHash = await sha256Hex(sig);
-  const scrapeKey = `scrape:v4:${sigHash}`;
+  const scrapeKey = `scrape:v5:${sigHash}`;
   if (!force) {
     const existing = await env.DB.prepare("SELECT payload_json, updated_at FROM media_meta_cache WHERE cache_key = ?")
       .bind(scrapeKey)
@@ -975,7 +1246,7 @@ async function handleMetaScrape(request, env) {
   }
 
   // 1. Check embedded {tmdb-id} or ttXXXX first (highest confidence, unless outer collection)
-  const isCollectionFlag = /合集|全集|系列|三部曲|电影合集|两部合集|全\d+部|1-\d+/.test(name);
+  const isCollectionFlag = Boolean(isDir) && /合集|全集|系列|三部曲|电影合集|两部合集|全\d+部|1-\d+/.test(name);
   if (!isCollectionFlag) {
     const embedded = extractEmbeddedIds([name, ...children]);
     if (embedded && embedded.tmdbId) {
@@ -1016,8 +1287,59 @@ async function handleMetaScrape(request, env) {
     }
   }
 
+  const { candidates, isCollection, mainCleaned, isGroupFolder } = buildScrapeCandidates(name, children, isDir);
+
+  // 2.5 Grouping folder protection (e.g. "DVD-REMUX", "蓝光REMUX", "前两部" with 2+ distinct movies inside)
+  if (isGroupFolder) {
+    const groupPayload = { matched: false, is_collection: true, is_group_folder: true };
+    await setCachedMetaJson(env, scrapeKey, groupPayload);
+    return json(groupPayload);
+  }
+
+  // 2.6 Parent Collection Parts Resolution (e.g. "第一部/第二部/第三部", "FL 1/2/3/4", "4K.mkv" under "W误-S-3")
+  if (parentCollectionId > 0) {
+    const singleChildCleaned = children.length === 1 ? cleanMediaTitle(children[0]) : null;
+    const childAlsoEmpty = Boolean(singleChildCleaned && singleChildCleaned.isIgnored);
+    const shouldTryParentParts = mainCleaned.isOrdinalWrapper || mainCleaned.isIgnored || childAlsoEmpty;
+    if (shouldTryParentParts) {
+      const parts = await fetchCollectionPartsCached(env, parentCollectionId);
+      if (parts && parts.length > 0) {
+        const itemYear = mainCleaned.year || (singleChildCleaned ? singleChildCleaned.year : null);
+        let pickedPart = null;
+        if (itemYear) {
+          pickedPart =
+            parts.find((p) => Number((p.release_date || "").slice(0, 4)) === itemYear) ||
+            parts.find((p) => {
+              const py = Number((p.release_date || "").slice(0, 4));
+              return py > 0 && Math.abs(py - itemYear) <= 1;
+            }) ||
+            null;
+        }
+        if (!pickedPart && mainCleaned.ordinalNum && mainCleaned.ordinalNum >= 1 && mainCleaned.ordinalNum <= parts.length) {
+          pickedPart = parts[mainCleaned.ordinalNum - 1];
+        }
+        if (!pickedPart && !isDir && mainCleaned.isGroupFolder && parentName) {
+          const pMatch = parentName.match(/(\d+)\s*(?:全\d+部|$)/);
+          if (pMatch) {
+            const pNum = Number(pMatch[1]);
+            if (pNum >= 1 && pNum <= parts.length) {
+              pickedPart = parts[pNum - 1];
+            } else if (parts.length > 0) {
+              pickedPart = parts[parts.length - 1];
+            }
+          }
+        }
+        if (pickedPart && pickedPart.id) {
+          const detail = await fetchAndFormatTmdbDetail(env, "movie", pickedPart.id, force);
+          const partOut = { ...detail, is_collection: false, is_tmdb_collection: false, is_group_folder: false };
+          await setCachedMetaJson(env, scrapeKey, partOut);
+          return json(partOut);
+        }
+      }
+    }
+  }
+
   // 3. Franchise / Series Collection ("钢铁侠系列", "复仇者联盟系列", "蜘蛛侠三部曲", "蜘蛛侠宇宙系列", "浪客剑心1-5")
-  const { candidates, isCollection, mainCleaned } = buildScrapeCandidates(name, children);
   if (isCollection && !mainCleaned.isIgnored && !mainCleaned.hasObfuscationMarker) {
     const collOut = await searchCollectionFromTmdb(env, mainCleaned.query, mainCleaned.query);
     if (collOut) {
@@ -1037,14 +1359,32 @@ async function handleMetaScrape(request, env) {
         return json(collHit);
       }
     }
-    matchedRef = await searchTmdbBest(env, deobf.title, deobf.year, isCollection || deobf.coll);
+    matchedRef = await searchTmdbBest(env, deobf.title, deobf.year, isCollection || deobf.coll, false);
   }
   if (!matchedRef) {
     for (const cand of candidates) {
-      const hit = await searchTmdbBest(env, cand.query, cand.year, isCollection);
+      const hit = await searchTmdbBest(env, cand.query, cand.year, isCollection, Boolean(cand.preferTv));
       if (hit) {
         matchedRef = hit;
         break;
+      }
+    }
+  }
+  // Parent-guided fallback for unnamed files inside non-TMDB collections or obfuscated sub-items
+  if (!matchedRef && parentName && (mainCleaned.isIgnored || mainCleaned.isOrdinalWrapper)) {
+    const pDeobf = deobfuscateRule(parentName, []);
+    const pCleaned = cleanMediaTitle(parentName);
+    const pTitle = pDeobf ? pDeobf.title : (!pCleaned.isIgnored ? pCleaned.query : "");
+    const yr = mainCleaned.year || (children[0] ? cleanMediaTitle(children[0]).year : null);
+    if (pTitle) {
+      if (yr) {
+        const ordSuffix = mainCleaned.ordinalNum && mainCleaned.ordinalNum > 1 ? ` ${mainCleaned.ordinalNum}` : "";
+        matchedRef = await searchTmdbBest(env, `${pTitle}${ordSuffix}`, yr, false, false);
+      } else if (!isDir && mainCleaned.isGroupFolder) {
+        const pMatch = parentName.match(/(\d+)\s*(?:全\d+部|$)/);
+        if (pMatch) {
+          matchedRef = await searchTmdbBest(env, `${pTitle}${pMatch[1]}`, null, false, false);
+        }
       }
     }
   }
@@ -1062,22 +1402,22 @@ async function handleMetaScrape(request, env) {
         }
       }
       if (aiGuess.english_title) {
-        matchedRef = await searchTmdbBest(env, aiGuess.english_title, aiGuess.year, isCollection || aiGuess.is_collection);
+        matchedRef = await searchTmdbBest(env, aiGuess.english_title, aiGuess.year, isCollection || aiGuess.is_collection, false);
       }
       if (!matchedRef && aiGuess.title) {
-        matchedRef = await searchTmdbBest(env, aiGuess.title, aiGuess.year, isCollection || aiGuess.is_collection);
+        matchedRef = await searchTmdbBest(env, aiGuess.title, aiGuess.year, isCollection || aiGuess.is_collection, false);
       }
     }
   }
 
   if (!matchedRef) {
-    const missPayload = { matched: false, is_collection: isCollection };
+    const missPayload = { matched: false, is_collection: isCollection, is_tmdb_collection: false, is_group_folder: false };
     await setCachedMetaJson(env, scrapeKey, missPayload);
     return json(missPayload);
   }
 
   const detail = await fetchAndFormatTmdbDetail(env, matchedRef.media_type, matchedRef.tmdb_id, force);
-  let out = { ...detail, is_collection: isCollection };
+  let out = { ...detail, is_collection: isCollection, is_tmdb_collection: false, is_group_folder: false };
   if (isCollection) {
     const collLabel = mainCleaned && !mainCleaned.isIgnored && !mainCleaned.hasObfuscationMarker ? mainCleaned.query : (aiGuess && aiGuess.title ? aiGuess.title : detail.title);
     out = {
@@ -1087,6 +1427,8 @@ async function handleMetaScrape(request, env) {
       overview: `收录多部《${collLabel}》系列影视作品，进入合集即可查看每部影片的独立海报、简介与演职员表。${detail.overview ? `\n\n代表作简介：${detail.overview}` : ""}`,
       genres: Array.from(new Set(["系列合集", ...(detail.genres || [])])).slice(0, 4),
       is_collection: true,
+      is_tmdb_collection: false,
+      is_group_folder: false,
     };
   }
   await setCachedMetaJson(env, scrapeKey, out);

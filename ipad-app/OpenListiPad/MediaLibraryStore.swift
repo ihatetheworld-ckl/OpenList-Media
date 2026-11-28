@@ -572,6 +572,8 @@ struct MediaMetadata: Codable, Hashable {
     let seasons_count: Int?
     let episodes_count: Int?
     let is_collection: Bool?
+    let is_tmdb_collection: Bool?
+    let is_group_folder: Bool?
 
     var displayRating: String? {
         guard let r = rating, r > 0 else { return nil }
@@ -664,6 +666,126 @@ final class PosterImageCache {
     }
 }
 
+struct ScrapeParentContext {
+    let name: String
+    let collectionId: Int?
+    let mediaType: String
+}
+
+enum MediaClassifier {
+    private static let audioExtensions: Set<String> = ["mp3", "m4a", "flac", "wav", "aac", "ogg", "wma", "opus"]
+
+    static func isAudioFile(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return audioExtensions.contains(ext)
+    }
+
+    static func isDisplayableMedia(_ item: MediaItem, allowAudio: Bool = false) -> Bool {
+        if item.isDir || item.isVideo { return true }
+        return allowAudio && isAudioFile(item.name)
+    }
+
+    static func isEpisodeFile(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"^\d{1,3}(?:\.\d+)?[.\s_-]"#,
+            #"(?i)^\d{1,3}\.(?:mp4|mkv|ts|avi|mov|flv|webm|m2ts)$"#,
+            #"^第\s*\d+(?:\.\d+)?\s*[集话]"#,
+            #"(?i)^(?:EP?|S\d+E)\d+"#
+        ]
+        return patterns.contains { trimmed.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    static func episodeSortNumber(_ name: String) -> Double? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"^第\s*(\d+(?:\.\d+)?)\s*[集话]"#,
+            #"(?i)^S\d+E(\d+(?:\.\d+)?)"#,
+            #"(?i)^EP?(\d+(?:\.\d+)?)"#,
+            #"^(\d{1,3}(?:\.\d+)?)(?:[.\s_-]|$)"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               m.numberOfRanges > 1,
+               let range = Range(m.range(at: 1), in: trimmed),
+               let num = Double(trimmed[range]) {
+                return num
+            }
+        }
+        return nil
+    }
+
+    static func sortEpisodes(_ items: [MediaItem]) -> [MediaItem] {
+        items.sorted { a, b in
+            if a.isDir != b.isDir { return a.isDir && !b.isDir }
+            switch (episodeSortNumber(a.name), episodeSortNumber(b.name)) {
+            case let (na?, nb?) where na != nb:
+                return na < nb
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+        }
+    }
+
+    static func isCollectionGroupFolderName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exactPattern = #"(?i)^(?:4k|2160p|1080p|720p|remux|blu-?ray|web-?dl|dvd(?:[-_\s]*remux)?|蓝光(?:[-_\s]*remux|原盘)?|国语\d*p?|粤语\d*p?|中字|前两部|前三部)$"#
+        if trimmed.range(of: exactPattern, options: .regularExpression) != nil { return true }
+        return trimmed.range(of: #"[（(](?:真人|动漫|动画|剧场版|TV版|电影版)[)）]\s*$"#, options: .regularExpression) != nil
+    }
+
+    static func collectionGroupLabel(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let regex = try? NSRegularExpression(pattern: #"[（(](真人|动漫|动画|剧场版|TV版|电影版)[)）]\s*$"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           m.numberOfRanges > 1,
+           let r = Range(m.range(at: 1), in: trimmed) {
+            return String(trimmed[r])
+        }
+        return trimmed
+    }
+
+    static func isQualityVersionFolderName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(
+            of: #"(?i)(?:^|[\s（(\[【._-])(?:4k|2160p|1080p|720p|480p|hdr|dv|remux|蓝光|高码|完整\d+集|1080p版|4k版|有声剧|番外|特别篇)(?:$|[\s）)\]】._-]|版)"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    static func qualityVersionLabel(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upper = trimmed.uppercased()
+        if trimmed.contains("有声剧") { return "有声剧" }
+        var tags: [String] = []
+        if upper.contains("4K") || upper.contains("2160P") { tags.append("4K") }
+        else if upper.contains("1080P") { tags.append("1080P") }
+        else if upper.contains("720P") { tags.append("720P") }
+        if upper.contains("REMUX") { tags.append("REMUX") }
+        if let regex = try? NSRegularExpression(pattern: #"完整\s*\d+\s*集"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r = Range(m.range, in: trimmed) {
+            tags.append(String(trimmed[r]))
+        }
+        return tags.isEmpty ? trimmed : tags.joined(separator: " ")
+    }
+
+    static func qualityVersionPriority(_ name: String) -> Int {
+        let upper = name.uppercased()
+        if name.contains("有声剧") || name.contains("花絮") { return 90 }
+        if upper.contains("4K") || upper.contains("2160P") { return 10 }
+        if name.contains("完整") && upper.contains("1080P") { return 20 }
+        if upper.contains("1080P") { return 30 }
+        if upper.contains("720P") { return 40 }
+        return 50
+    }
+}
+
 @MainActor
 final class MediaMetadataStore: ObservableObject {
     static let shared = MediaMetadataStore()
@@ -682,7 +804,7 @@ final class MediaMetadataStore: ObservableObject {
 
     private var cacheFileURL: URL {
         let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache_v3.json")
+        return base.appendingPathComponent("OpenList", isDirectory: true).appendingPathComponent("media_meta_cache_v4.json")
     }
 
     private init() {
@@ -693,13 +815,26 @@ final class MediaMetadataStore: ObservableObject {
         itemsByPath[CloudSyncManager.normalizeLibraryPath(path)]
     }
 
-    func scrapeItems(_ items: [MediaItem], store: MediaLibraryStore, force: Bool = false) async {
+    func scrapeItems(
+        _ items: [MediaItem],
+        store: MediaLibraryStore,
+        force: Bool = false,
+        parentContext: ScrapeParentContext? = nil
+    ) async {
         let sync = CloudSyncManager.shared
         guard sync.isSignedIn, !sync.bearerToken.isEmpty else { return }
 
         let targets = items.filter { item in
             let norm = CloudSyncManager.normalizeLibraryPath(item.path)
             guard item.isDir || item.isVideo else { return false }
+            if parentContext?.mediaType == "tv" {
+                if !item.isDir || MediaClassifier.isQualityVersionFolderName(item.name) {
+                    return false
+                }
+            }
+            if !item.isDir && MediaClassifier.isEpisodeFile(item.name) {
+                return false
+            }
             guard !inFlightPaths.contains(norm) else { return false }
             if force { return true }
             if let existing = itemsByPath[norm] {
@@ -724,7 +859,13 @@ final class MediaMetadataStore: ObservableObject {
                     let norm = CloudSyncManager.normalizeLibraryPath(item.path)
                     inFlightPaths.insert(norm)
                     group.addTask { [weak self] in
-                        await self?.scrapeSingle(item: item, normalizedPath: norm, store: store, force: force)
+                        await self?.scrapeSingle(
+                            item: item,
+                            normalizedPath: norm,
+                            store: store,
+                            force: force,
+                            parentContext: parentContext
+                        )
                     }
                 }
             }
@@ -732,7 +873,13 @@ final class MediaMetadataStore: ObservableObject {
         saveCache()
     }
 
-    private func scrapeSingle(item: MediaItem, normalizedPath: String, store: MediaLibraryStore, force: Bool) async {
+    private func scrapeSingle(
+        item: MediaItem,
+        normalizedPath: String,
+        store: MediaLibraryStore,
+        force: Bool,
+        parentContext: ScrapeParentContext?
+    ) async {
         defer { inFlightPaths.remove(normalizedPath) }
         let sync = CloudSyncManager.shared
         guard sync.isSignedIn, !sync.bearerToken.isEmpty else { return }
@@ -752,9 +899,17 @@ final class MediaMetadataStore: ObservableObject {
 
         var body: [String: Any] = [
             "name": item.name,
+            "is_dir": item.isDir,
             "children": childrenNames,
             "force": force,
         ]
+        if let parentContext {
+            body["parent_name"] = parentContext.name
+            body["parent_type"] = parentContext.mediaType
+            if let cid = parentContext.collectionId, cid > 0 {
+                body["parent_collection_id"] = cid
+            }
+        }
         if let ov = sync.mediaOverrides[normalizedPath] {
             body["override"] = [
                 "media_type": ov.media_type,

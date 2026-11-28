@@ -674,6 +674,12 @@ private struct MediaGridCard: View {
     }
 }
 
+struct CollectionGroupTab: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let items: [MediaItem]
+}
+
 struct MediaDetailView: View {
     let item: MediaItem
     @ObservedObject var store: MediaLibraryStore
@@ -681,6 +687,12 @@ struct MediaDetailView: View {
     @ObservedObject private var metaStore = MediaMetadataStore.shared
 
     @State private var childItems: [MediaItem] = []
+    @State private var collectionGroups: [CollectionGroupTab] = []
+    @State private var selectedGroupId: String = "__all__"
+    @State private var versionDirs: [MediaItem] = []
+    @State private var selectedVersionPath: String? = nil
+    @State private var versionItemsByPath: [String: [MediaItem]] = [:]
+    @State private var isLoadingVersionItems = false
     @State private var isLoadingChildren = false
     @State private var showRematchSheet = false
 
@@ -688,14 +700,37 @@ struct MediaDetailView: View {
         metaStore.metadata(for: item.path)
     }
 
+    private var activeVersionItems: [MediaItem] {
+        guard let vPath = selectedVersionPath else { return [] }
+        return versionItemsByPath[vPath] ?? []
+    }
+
     private var playableVideos: [MediaItem] {
         if item.isVideo { return [item] }
+        if !versionDirs.isEmpty {
+            let fromSelected = activeVersionItems.filter(\.isVideo)
+            if !fromSelected.isEmpty { return fromSelected }
+            return versionDirs.compactMap { versionItemsByPath[$0.path] }.flatMap { $0 }.filter(\.isVideo)
+        }
         return childItems.filter(\.isVideo)
     }
 
     private var primaryPlayable: MediaItem? {
         if item.isVideo { return item }
-        return playableVideos.sorted { $0.size > $1.size }.first
+        let videos = playableVideos
+        guard !videos.isEmpty else { return nil }
+        if meta?.media_type == "tv" || videos.count >= 3 || !versionDirs.isEmpty {
+            if let inProgress = videos.compactMap({ v -> (MediaItem, Int)? in
+                guard let s = sync.savedProgress(for: v.path),
+                      s.position >= 3,
+                      (s.duration <= 0 || s.position < s.duration - 30) else { return nil }
+                return (v, s.updated_at)
+            }).max(by: { $0.1 < $1.1 })?.0 {
+                return inProgress
+            }
+            return MediaClassifier.sortEpisodes(videos).first ?? videos.first
+        }
+        return videos.sorted { $0.size > $1.size }.first
     }
 
     private var savedResumeEntry: PlaybackProgressEntry? {
@@ -712,7 +747,25 @@ struct MediaDetailView: View {
         meta?.is_collection == true || meta?.media_type == "collection"
     }
 
+    private var displayedCollectionItems: [MediaItem] {
+        if collectionGroups.isEmpty { return childItems }
+        if selectedGroupId == "__all__" { return collectionGroups.flatMap(\.items) }
+        return collectionGroups.first(where: { $0.id == selectedGroupId })?.items ?? childItems
+    }
+
     private let collectionColumns = [GridItem(.adaptive(minimum: 112, maximum: 165), spacing: 14)]
+
+    private func filterChipButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(active ? .semibold : .regular))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(active ? Color.accentColor : Color(.secondarySystemGroupedBackground), in: Capsule())
+                .foregroundStyle(active ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
 
     var body: some View {
         ScrollView {
@@ -887,40 +940,82 @@ struct MediaDetailView: View {
                     }
 
                     if item.isDir {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text(isCollectionItem ? "合集影片 (\(childItems.count))" : "片源内容 (\(childItems.count))")
-                                    .font(.headline)
-                                if isLoadingChildren {
-                                    ProgressView()
-                                }
-                            }
+                        VStack(alignment: .leading, spacing: 12) {
                             if isCollectionItem {
+                                HStack {
+                                    Text("合集影片 (\(displayedCollectionItems.count))")
+                                        .font(.headline)
+                                    if isLoadingChildren {
+                                        ProgressView()
+                                    }
+                                }
+
+                                if !collectionGroups.isEmpty {
+                                    let totalCount = collectionGroups.reduce(0) { $0 + $1.items.count }
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            filterChipButton("全部 (\(totalCount))", active: selectedGroupId == "__all__") {
+                                                selectedGroupId = "__all__"
+                                            }
+                                            ForEach(collectionGroups) { grp in
+                                                filterChipButton("\(grp.label) (\(grp.items.count))", active: selectedGroupId == grp.id) {
+                                                    selectedGroupId = grp.id
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 LazyVGrid(columns: collectionColumns, spacing: 16) {
-                                    ForEach(childItems) { child in
+                                    ForEach(displayedCollectionItems) { child in
                                         NavigationLink(value: MediaDetailDestination(item: child)) {
                                             MediaGridCard(item: child, metadata: metaStore.metadata(for: child.path))
                                         }
                                         .buttonStyle(.plain)
                                     }
                                 }
-                            } else {
-                                ForEach(childItems) { child in
-                                    if child.isDir {
-                                        NavigationLink(value: MediaDetailDestination(item: child)) {
-                                            detailChildRow(child)
-                                        }
-                                        .buttonStyle(.plain)
-                                    } else {
-                                        Button {
-                                            if child.isVideo {
-                                                store.playVideo(at: child.path)
-                                            }
-                                        } label: {
-                                            detailChildRow(child)
-                                        }
-                                        .buttonStyle(.plain)
+                            } else if !versionDirs.isEmpty {
+                                HStack {
+                                    Text("版本与剧集 (\(activeVersionItems.count))")
+                                        .font(.headline)
+                                    if isLoadingChildren || isLoadingVersionItems {
+                                        ProgressView()
                                     }
+                                }
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(versionDirs) { dir in
+                                            filterChipButton(MediaClassifier.qualityVersionLabel(dir.name), active: selectedVersionPath == dir.path) {
+                                                selectedVersionPath = dir.path
+                                                Task { await loadVersionFolder(dir) }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                ForEach(activeVersionItems) { entry in
+                                    detailNavigationOrPlayRow(entry)
+                                }
+
+                                if !childItems.isEmpty {
+                                    Text("其他片源 (\(childItems.count))")
+                                        .font(.subheadline.weight(.semibold))
+                                        .padding(.top, 4)
+                                    ForEach(childItems) { child in
+                                        detailNavigationOrPlayRow(child)
+                                    }
+                                }
+                            } else {
+                                HStack {
+                                    Text(meta?.media_type == "tv" ? "选集列表 (\(childItems.count))" : "片源内容 (\(childItems.count))")
+                                        .font(.headline)
+                                    if isLoadingChildren {
+                                        ProgressView()
+                                    }
+                                }
+                                ForEach(childItems) { child in
+                                    detailNavigationOrPlayRow(child)
                                 }
                             }
                         }
@@ -948,15 +1043,140 @@ struct MediaDetailView: View {
             MediaRematchSheet(item: item, metaStore: metaStore)
         }
         .task(id: item.path) {
-            await metaStore.scrapeItems([item], store: store, force: false)
-            if item.isDir {
-                isLoadingChildren = true
-                if let entries = try? await store.listDirectory(path: item.path, forceRefresh: false) {
-                    childItems = store.sortMediaItems(entries)
-                    await metaStore.scrapeItems(childItems, store: store, force: false)
-                }
-                isLoadingChildren = false
+            await loadDetailContents()
+        }
+    }
+
+    @ViewBuilder
+    private func detailNavigationOrPlayRow(_ child: MediaItem) -> some View {
+        if child.isDir {
+            NavigationLink(value: MediaDetailDestination(item: child)) {
+                detailChildRow(child)
             }
+            .buttonStyle(.plain)
+        } else {
+            Button {
+                if child.isVideo || MediaClassifier.isAudioFile(child.name) {
+                    store.playVideo(at: child.path)
+                }
+            } label: {
+                detailChildRow(child)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func loadDetailContents() async {
+        await metaStore.scrapeItems([item], store: store, force: false)
+        guard item.isDir else { return }
+
+        isLoadingChildren = true
+        defer { isLoadingChildren = false }
+
+        guard let rawEntries = try? await store.listDirectory(path: item.path, forceRefresh: false) else {
+            return
+        }
+        let filtered = rawEntries.filter { MediaClassifier.isDisplayableMedia($0, allowAudio: false) }
+        let sortedBase = store.sortMediaItems(filtered)
+
+        let currentMeta = metaStore.metadata(for: item.path)
+        let isColl = currentMeta?.is_collection == true || currentMeta?.media_type == "collection"
+        let parentCtx = ScrapeParentContext(
+            name: item.name,
+            collectionId: currentMeta?.is_tmdb_collection == true ? currentMeta?.tmdb_id : nil,
+            mediaType: currentMeta?.media_type ?? (isColl ? "collection" : "")
+        )
+
+        if isColl {
+            versionDirs = []
+            selectedVersionPath = nil
+            versionItemsByPath = [:]
+            childItems = sortedBase
+
+            var builtGroups: [CollectionGroupTab] = []
+            var groupedPaths: Set<String> = []
+            var flattenedForScrape: [MediaItem] = []
+
+            for sub in sortedBase where sub.isDir && MediaClassifier.isCollectionGroupFolderName(sub.name) {
+                if let subRaw = try? await store.listDirectory(path: sub.path, forceRefresh: false) {
+                    let subMedia = store.sortMediaItems(subRaw.filter { MediaClassifier.isDisplayableMedia($0, allowAudio: false) })
+                    if subMedia.count >= 2 {
+                        builtGroups.append(CollectionGroupTab(
+                            id: sub.path,
+                            label: MediaClassifier.collectionGroupLabel(sub.name),
+                            items: subMedia
+                        ))
+                        groupedPaths.insert(sub.path)
+                        flattenedForScrape.append(contentsOf: subMedia)
+                    }
+                }
+            }
+
+            if !builtGroups.isEmpty {
+                let remaining = sortedBase.filter { !groupedPaths.contains($0.path) }
+                if !remaining.isEmpty {
+                    builtGroups.append(CollectionGroupTab(id: "__direct__", label: "正片/其他", items: remaining))
+                    flattenedForScrape.append(contentsOf: remaining)
+                }
+                collectionGroups = builtGroups
+                selectedGroupId = "__all__"
+                await metaStore.scrapeItems(flattenedForScrape, store: store, force: false, parentContext: parentCtx)
+            } else {
+                collectionGroups = []
+                await metaStore.scrapeItems(sortedBase, store: store, force: false, parentContext: parentCtx)
+            }
+            return
+        }
+
+        collectionGroups = []
+        let qDirs = sortedBase
+            .filter { $0.isDir && MediaClassifier.isQualityVersionFolderName($0.name) }
+            .sorted { a, b in
+                let pa = MediaClassifier.qualityVersionPriority(a.name)
+                let pb = MediaClassifier.qualityVersionPriority(b.name)
+                if pa != pb { return pa < pb }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+
+        if !qDirs.isEmpty {
+            versionDirs = qDirs
+            let nonVersionItems = sortedBase.filter { child in
+                !qDirs.contains(where: { $0.path == child.path })
+            }
+            childItems = MediaClassifier.sortEpisodes(nonVersionItems)
+
+            if let firstDir = qDirs.first {
+                selectedVersionPath = firstDir.path
+                await loadVersionFolder(firstDir)
+            }
+
+            let subFoldersToScrape = nonVersionItems.filter(\.isDir)
+            if !subFoldersToScrape.isEmpty {
+                await metaStore.scrapeItems(subFoldersToScrape, store: store, force: false, parentContext: parentCtx)
+            }
+        } else {
+            versionDirs = []
+            selectedVersionPath = nil
+            versionItemsByPath = [:]
+            childItems = MediaClassifier.sortEpisodes(sortedBase)
+
+            let subDirsToScrape = childItems.filter(\.isDir)
+            if !subDirsToScrape.isEmpty {
+                await metaStore.scrapeItems(subDirsToScrape, store: store, force: false, parentContext: parentCtx)
+            }
+        }
+    }
+
+    private func loadVersionFolder(_ dir: MediaItem) async {
+        if versionItemsByPath[dir.path] != nil { return }
+        isLoadingVersionItems = true
+        defer { isLoadingVersionItems = false }
+        let allowAudio = dir.name.contains("有声剧")
+        if let raw = try? await store.listDirectory(path: dir.path, forceRefresh: false) {
+            let filtered = raw.filter { MediaClassifier.isDisplayableMedia($0, allowAudio: allowAudio) }
+            versionItemsByPath[dir.path] = MediaClassifier.sortEpisodes(filtered)
+        } else {
+            versionItemsByPath[dir.path] = []
         }
     }
 

@@ -1381,6 +1381,12 @@ private fun MediaPosterCard(
     }
 }
 
+private data class CollectionGroupTab(
+    val id: String,
+    val label: String,
+    val items: List<MediaEntry>
+)
+
 @Composable
 private fun MediaDetailOverlayScreen(
     entry: MediaEntry,
@@ -1396,29 +1402,153 @@ private fun MediaDetailOverlayScreen(
 ) {
     val metadataMap by metadataManager.metadataMap.collectAsState()
     val meta = metadataMap[metadataManager.normalizePath(entry.path)]
+    val scope = rememberCoroutineScope()
 
     var childItems by remember(entry.path) { mutableStateOf<List<MediaEntry>>(emptyList()) }
+    var collectionGroups by remember(entry.path) { mutableStateOf<List<CollectionGroupTab>>(emptyList()) }
+    var selectedGroupId by remember(entry.path) { mutableStateOf("__all__") }
+    var versionDirs by remember(entry.path) { mutableStateOf<List<MediaEntry>>(emptyList()) }
+    var selectedVersionPath by remember(entry.path) { mutableStateOf<String?>(null) }
+    var versionItemsByPath by remember(entry.path) { mutableStateOf<Map<String, List<MediaEntry>>>(emptyMap()) }
+    var isLoadingVersionItems by remember(entry.path) { mutableStateOf(false) }
     var isLoadingChildren by remember(entry.path) { mutableStateOf(false) }
 
-    LaunchedEffect(entry.path) {
-        metadataManager.scrapeEntriesAsync(listOf(entry), repository, force = false)
-        if (entry.isDir) {
-            isLoadingChildren = true
-            runCatching { repository.listDirectory(entry.path, refresh = false) }
-                .onSuccess { list ->
-                    childItems = list
-                    metadataManager.scrapeEntriesAsync(list, repository, force = false)
+    fun loadVersionDirIfNeeded(dir: MediaEntry) {
+        if (versionItemsByPath.containsKey(dir.path)) return
+        scope.launch {
+            isLoadingVersionItems = true
+            val allowAudio = dir.name.contains("有声剧")
+            runCatching { repository.listDirectory(dir.path, refresh = false) }
+                .onSuccess { raw ->
+                    val sorted = MediaClassifier.sortEpisodes(
+                        raw.filter { MediaClassifier.isDisplayableMedia(it, allowAudio = allowAudio) }
+                    )
+                    versionItemsByPath = versionItemsByPath + (dir.path to sorted)
                 }
-            isLoadingChildren = false
+            isLoadingVersionItems = false
         }
     }
 
-    val isCollectionItem = meta?.isCollection == true || meta?.mediaType == "collection"
-    val playableVideos = remember(entry, childItems) {
-        if (entry.isVideo) listOf(entry) else childItems.filter { it.isVideo }
+    LaunchedEffect(entry.path) {
+        metadataManager.scrapeEntries(listOf(entry), repository, force = false)
+        if (!entry.isDir) return@LaunchedEffect
+        isLoadingChildren = true
+        val rawList = runCatching { repository.listDirectory(entry.path, refresh = false) }.getOrNull()
+        if (rawList != null) {
+            val filtered = rawList.filter { MediaClassifier.isDisplayableMedia(it, allowAudio = false) }
+            val currentMeta = metadataManager.getMetadata(entry.path)
+            val isColl = currentMeta?.isCollection == true || currentMeta?.mediaType == "collection"
+            val parentCtx = ScrapeParentContext(
+                name = entry.name,
+                collectionId = currentMeta?.tmdbId?.takeIf { currentMeta.isTmdbCollection },
+                mediaType = currentMeta?.mediaType ?: if (isColl) "collection" else ""
+            )
+
+            if (isColl) {
+                versionDirs = emptyList()
+                selectedVersionPath = null
+                versionItemsByPath = emptyMap()
+                childItems = filtered
+
+                val builtGroups = mutableListOf<CollectionGroupTab>()
+                val groupedPaths = HashSet<String>()
+                val flattened = mutableListOf<MediaEntry>()
+                for (sub in filtered) {
+                    if (sub.isDir && MediaClassifier.isCollectionGroupFolderName(sub.name)) {
+                        val subRaw = runCatching { repository.listDirectory(sub.path, refresh = false) }.getOrNull() ?: continue
+                        val subMedia = subRaw.filter { MediaClassifier.isDisplayableMedia(it, allowAudio = false) }
+                        if (subMedia.size >= 2) {
+                            builtGroups.add(CollectionGroupTab(sub.path, MediaClassifier.collectionGroupLabel(sub.name), subMedia))
+                            groupedPaths.add(sub.path)
+                            flattened.addAll(subMedia)
+                        }
+                    }
+                }
+                if (builtGroups.isNotEmpty()) {
+                    val remaining = filtered.filter { it.path !in groupedPaths }
+                    if (remaining.isNotEmpty()) {
+                        builtGroups.add(CollectionGroupTab("__direct__", "正片/其他", remaining))
+                        flattened.addAll(remaining)
+                    }
+                    collectionGroups = builtGroups
+                    selectedGroupId = "__all__"
+                    metadataManager.scrapeEntriesAsync(flattened, repository, force = false, parentContext = parentCtx)
+                } else {
+                    collectionGroups = emptyList()
+                    metadataManager.scrapeEntriesAsync(filtered, repository, force = false, parentContext = parentCtx)
+                }
+            } else {
+                collectionGroups = emptyList()
+                val qDirs = filtered
+                    .filter { it.isDir && MediaClassifier.isQualityVersionFolderName(it.name) }
+                    .sortedWith(compareBy<MediaEntry> { MediaClassifier.qualityVersionPriority(it.name) }.thenBy { it.name.lowercase() })
+
+                if (qDirs.isNotEmpty()) {
+                    versionDirs = qDirs
+                    val qPaths = qDirs.mapTo(HashSet()) { it.path }
+                    val nonVersion = MediaClassifier.sortEpisodes(filtered.filter { it.path !in qPaths })
+                    childItems = nonVersion
+
+                    val firstDir = qDirs.first()
+                    selectedVersionPath = firstDir.path
+                    val allowAudio = firstDir.name.contains("有声剧")
+                    runCatching { repository.listDirectory(firstDir.path, refresh = false) }
+                        .onSuccess { firstRaw ->
+                            val sortedFirst = MediaClassifier.sortEpisodes(
+                                firstRaw.filter { MediaClassifier.isDisplayableMedia(it, allowAudio = allowAudio) }
+                            )
+                            versionItemsByPath = mapOf(firstDir.path to sortedFirst)
+                        }
+
+                    val nonVersionDirs = nonVersion.filter { it.isDir }
+                    if (nonVersionDirs.isNotEmpty()) {
+                        metadataManager.scrapeEntriesAsync(nonVersionDirs, repository, force = false, parentContext = parentCtx)
+                    }
+                } else {
+                    versionDirs = emptyList()
+                    selectedVersionPath = null
+                    versionItemsByPath = emptyMap()
+                    val sortedEp = MediaClassifier.sortEpisodes(filtered)
+                    childItems = sortedEp
+                    val subDirs = sortedEp.filter { it.isDir }
+                    if (subDirs.isNotEmpty()) {
+                        metadataManager.scrapeEntriesAsync(subDirs, repository, force = false, parentContext = parentCtx)
+                    }
+                }
+            }
+        }
+        isLoadingChildren = false
     }
-    val primaryPlayable = remember(entry, playableVideos) {
-        if (entry.isVideo) entry else playableVideos.maxByOrNull { it.size }
+
+    val isCollectionItem = meta?.isCollection == true || meta?.mediaType == "collection"
+    val displayedCollectionItems = remember(childItems, collectionGroups, selectedGroupId) {
+        if (collectionGroups.isEmpty()) childItems
+        else if (selectedGroupId == "__all__") collectionGroups.flatMap { it.items }
+        else collectionGroups.firstOrNull { it.id == selectedGroupId }?.items ?: childItems
+    }
+    val activeVersionItems = remember(selectedVersionPath, versionItemsByPath) {
+        selectedVersionPath?.let { versionItemsByPath[it] } ?: emptyList()
+    }
+    val playableVideos = remember(entry, childItems, versionDirs, activeVersionItems, versionItemsByPath) {
+        if (entry.isVideo) listOf(entry)
+        else if (versionDirs.isNotEmpty()) {
+            val selectedVids = activeVersionItems.filter { it.isVideo }
+            if (selectedVids.isNotEmpty()) selectedVids
+            else versionDirs.flatMap { versionItemsByPath[it.path].orEmpty() }.filter { it.isVideo }
+        } else childItems.filter { it.isVideo }
+    }
+    val primaryPlayable = remember(entry, playableVideos, meta, versionDirs, syncState.playbackProgress) {
+        if (entry.isVideo) entry
+        else if (playableVideos.isEmpty()) null
+        else if (meta?.mediaType == "tv" || playableVideos.size >= 3 || versionDirs.isNotEmpty()) {
+            val inProgress = playableVideos.mapNotNull { v ->
+                val p = syncState.playbackProgress[v.path] ?: return@mapNotNull null
+                if (p.position >= 3.0 && (p.duration <= 0.0 || p.position < p.duration - 30.0)) v to p.updatedAt else null
+            }.maxByOrNull { it.second }?.first
+            inProgress ?: MediaClassifier.sortEpisodes(playableVideos).firstOrNull()
+        } else {
+            playableVideos.maxByOrNull { it.size }
+        }
     }
     val savedProgress = remember(primaryPlayable, syncState.playbackProgress) {
         primaryPlayable?.let { syncState.playbackProgress[it.path] }?.takeIf {
@@ -1718,6 +1848,12 @@ private fun MediaDetailOverlayScreen(
 
             if (entry.isDir) {
                 item {
+                    val heading = when {
+                        isCollectionItem -> "合集影片 (${displayedCollectionItems.size})"
+                        versionDirs.isNotEmpty() -> "版本与剧集 (${activeVersionItems.size})"
+                        meta?.mediaType == "tv" -> "选集列表 (${childItems.size})"
+                        else -> "片源内容 (${childItems.size})"
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1725,18 +1861,42 @@ private fun MediaDetailOverlayScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (isCollectionItem) "合集影片 (${childItems.size})" else "片源内容 (${childItems.size})",
+                            text = heading,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
-                        if (isLoadingChildren) {
+                        if (isLoadingChildren || isLoadingVersionItems) {
                             Spacer(Modifier.width(10.dp))
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         }
                     }
                 }
                 if (isCollectionItem) {
-                    val rows = childItems.chunked(3)
+                    if (collectionGroups.isNotEmpty()) {
+                        item {
+                            val totalCount = collectionGroups.sumOf { it.items.size }
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                item {
+                                    FilterChip(
+                                        selected = selectedGroupId == "__all__",
+                                        onClick = { selectedGroupId = "__all__" },
+                                        label = { Text("全部 ($totalCount)") }
+                                    )
+                                }
+                                items(collectionGroups, key = { it.id }) { grp ->
+                                    FilterChip(
+                                        selected = selectedGroupId == grp.id,
+                                        onClick = { selectedGroupId = grp.id },
+                                        label = { Text("${grp.label} (${grp.items.size})") }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    val rows = displayedCollectionItems.chunked(3)
                     items(rows) { rowItems ->
                         Row(
                             modifier = Modifier
@@ -1760,72 +1920,136 @@ private fun MediaDetailOverlayScreen(
                             }
                         }
                     }
-                } else {
-                    items(childItems, key = { it.path }) { child ->
-                        val childMeta = metadataMap[metadataManager.normalizePath(child.path)]
-                        ElevatedCard(
-                            onClick = {
-                                if (child.isDir) onOpenChildDir(child)
-                                else if (child.isVideo) onPlayVideo(child.path)
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                } else if (versionDirs.isNotEmpty()) {
+                    item {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                if (childMeta?.posterPath != null && childMeta.matched) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        modifier = Modifier
-                                            .width(38.dp)
-                                            .height(54.dp)
-                                    ) {
-                                        RemotePosterImage(
-                                            relativePath = childMeta.posterPath,
-                                            serverUrl = syncState.serverUrl,
-                                            modifier = Modifier.fillMaxSize(),
-                                            fallback = {}
-                                        )
-                                    }
-                                } else {
-                                    Icon(
-                                        imageVector = if (child.isDir) Icons.Rounded.Folder else if (child.isVideo) Icons.Rounded.PlayArrow else Icons.Rounded.FolderOpen,
-                                        contentDescription = null,
-                                        tint = if (child.isVideo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = childMeta?.title?.takeIf { childMeta.matched && it.isNotBlank() } ?: child.cleanTitle,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = child.name,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (!child.isDir && child.size > 0L) {
-                                    Text(
-                                        text = MediaLibraryRepository.formatSize(child.size),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                            items(versionDirs, key = { it.path }) { dir ->
+                                FilterChip(
+                                    selected = selectedVersionPath == dir.path,
+                                    onClick = {
+                                        selectedVersionPath = dir.path
+                                        loadVersionDirIfNeeded(dir)
+                                    },
+                                    label = { Text(MediaClassifier.qualityVersionLabel(dir.name)) }
+                                )
                             }
                         }
                     }
+                    items(activeVersionItems, key = { it.path }) { child ->
+                        DetailChildCardRow(
+                            child = child,
+                            childMeta = metadataMap[metadataManager.normalizePath(child.path)],
+                            serverUrl = syncState.serverUrl,
+                            onClick = {
+                                if (child.isDir) onOpenChildDir(child)
+                                else if (child.isVideo || MediaClassifier.isAudioFile(child.name)) onPlayVideo(child.path)
+                            }
+                        )
+                    }
+                    if (childItems.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "其他片源 (${childItems.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp)
+                            )
+                        }
+                        items(childItems, key = { "extra_${it.path}" }) { child ->
+                            DetailChildCardRow(
+                                child = child,
+                                childMeta = metadataMap[metadataManager.normalizePath(child.path)],
+                                serverUrl = syncState.serverUrl,
+                                onClick = {
+                                    if (child.isDir) onOpenChildDir(child)
+                                    else if (child.isVideo || MediaClassifier.isAudioFile(child.name)) onPlayVideo(child.path)
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    items(childItems, key = { it.path }) { child ->
+                        DetailChildCardRow(
+                            child = child,
+                            childMeta = metadataMap[metadataManager.normalizePath(child.path)],
+                            serverUrl = syncState.serverUrl,
+                            onClick = {
+                                if (child.isDir) onOpenChildDir(child)
+                                else if (child.isVideo || MediaClassifier.isAudioFile(child.name)) onPlayVideo(child.path)
+                            }
+                        )
+                    }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailChildCardRow(
+    child: MediaEntry,
+    childMeta: MediaMetadata?,
+    serverUrl: String,
+    onClick: () -> Unit
+) {
+    ElevatedCard(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (childMeta?.posterPath != null && childMeta.matched) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .width(38.dp)
+                        .height(54.dp)
+                ) {
+                    RemotePosterImage(
+                        relativePath = childMeta.posterPath,
+                        serverUrl = serverUrl,
+                        modifier = Modifier.fillMaxSize(),
+                        fallback = {}
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = if (child.isDir) Icons.Rounded.Folder else if (child.isVideo) Icons.Rounded.PlayArrow else Icons.Rounded.FolderOpen,
+                    contentDescription = null,
+                    tint = if (child.isVideo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = childMeta?.title?.takeIf { childMeta.matched && it.isNotBlank() } ?: child.cleanTitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = child.name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (!child.isDir && child.size > 0L) {
+                Text(
+                    text = MediaLibraryRepository.formatSize(child.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
