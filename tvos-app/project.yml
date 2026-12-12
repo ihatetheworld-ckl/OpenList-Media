@@ -1,0 +1,61 @@
+name: OpenListTV
+options:
+  bundleIdPrefix: com.ihatetheworld
+  deploymentTarget:
+    tvOS: "16.0"
+  xcodeVersion: "16.0"
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    from: 1.0.0
+targets:
+  OpenListTV:
+    type: application
+    platform: tvOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OpenListTV
+        excludes:
+          - "Vendor/**"
+          - "SeedData/**"
+          - "Fonts/**"
+          - "Info.plist"
+      - path: OpenListTV/SeedData
+        type: folder
+        buildPhase: resources
+      - path: OpenListTV/Fonts
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ihatetheworld.openlist.tv
+        PRODUCT_NAME: OpenList
+        INFOPLIST_FILE: OpenListTV/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: OpenListTV/OpenListTV-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/OpenListTV/Vendor/OpenList"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/OpenListTV/Vendor/OpenList"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lopenlist"
+          - "-lsqlite3"
+          - "-lresolv"
+        SDKROOT: appletvos
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: W6NQ3G4A96
+        ENABLE_BITCODE: NO
+        SWIFT_VERSION: "5.0"
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
+      - sdk: libresolv.tbd
+      - sdk: libsqlite3.tbd
+      - sdk: Security.framework
+      - sdk: AVFoundation.framework
+      - sdk: Metal.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreImage.framework
+      - sdk: GameController.framework

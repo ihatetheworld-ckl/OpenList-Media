@@ -16,6 +16,8 @@ ipad-app/.derived-data/
 ipad-app/build/
 ipad-app/build-openlist/
 ipad-app/OpenListiPad/Vendor/OpenList/libopenlist.a
+tvos-app/build/
+tvos-app/OpenListTV/Vendor/OpenList/libopenlist.a
 android-app/.gradle/
 android-app/.kotlin/
 android-app/app/build/
@@ -28,10 +30,12 @@ android-app/app/src/main/jniLibs/arm64-v8a/libopenlist.so
 
 # Bundled large system fonts
 ipad-app/OpenListiPad/Fonts/*.ttf
+tvos-app/OpenListTV/Fonts/*.ttf
 android-app/app/src/main/assets/fonts/*.ttf
 
 # Sensitive local credentials & seed runtime databases
 ipad-app/OpenListiPad/SeedData/
+tvos-app/OpenListTV/SeedData/
 android-app/app/src/main/assets/seed/
 .env
 .env.*
