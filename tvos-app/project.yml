@@ -31,6 +31,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.ihatetheworld.openlist.tv
         PRODUCT_NAME: OpenList
         INFOPLIST_FILE: OpenListTV/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         SWIFT_OBJC_BRIDGING_HEADER: OpenListTV/OpenListTV-Bridging-Header.h
         HEADER_SEARCH_PATHS:
           - "$(inherited)"

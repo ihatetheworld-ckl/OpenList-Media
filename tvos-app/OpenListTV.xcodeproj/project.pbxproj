@@ -21,6 +21,7 @@
 		98FA0A86CABA9D02BFD37CE9 /* OpenListTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1DCBA9DCBB37C32C51348B4 /* OpenListTVApp.swift */; };
 		99449BEC230932CF87572902 /* OpenListClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB26A5775607BBF911190004 /* OpenListClient.swift */; };
 		A70DAA1D5553FAC21A9E0C1F /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 6AC1C9CDCC2C68789FDF6CFB /* libsqlite3.tbd */; };
+		AC6FF10EB30663D9E1E64B27 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2466E2530FD12BDCC9597BEF /* Assets.xcassets */; };
 		ACBA3D8DD2D5F7794AA2179E /* SeedData in Resources */ = {isa = PBXBuildFile; fileRef = B501C0C9F3C19CB04747AB86 /* SeedData */; };
 		B784327D8240E1341C92A4D2 /* MediaLibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CA3E8E08963130E06FD7DB3 /* MediaLibraryStore.swift */; };
 		C08627481C266D220DDC21C1 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 731A91B678A37479D67C9B07 /* Security.framework */; };
@@ -33,6 +34,7 @@
 
 /* Begin PBXFileReference section */
 		076E15F582DDF36793DB3FC3 /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
+		2466E2530FD12BDCC9597BEF /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		27F76BEC80E12F47DCE61542 /* GameController.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = GameController.framework; path = System/Library/Frameworks/GameController.framework; sourceTree = SDKROOT; };
 		3AEFDE86648BBE2D88A696D2 /* CloudSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncManager.swift; sourceTree = "<group>"; };
 		5CA3E8E08963130E06FD7DB3 /* MediaLibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaLibraryStore.swift; sourceTree = "<group>"; };
@@ -80,6 +82,7 @@
 		138716B2EBC21CD94D1EE2F7 /* OpenListTV */ = {
 			isa = PBXGroup;
 			children = (
+				2466E2530FD12BDCC9597BEF /* Assets.xcassets */,
 				3AEFDE86648BBE2D88A696D2 /* CloudSyncManager.swift */,
 				5CA3E8E08963130E06FD7DB3 /* MediaLibraryStore.swift */,
 				69AD1A1D39A2D439E34D1AD1 /* MetalLayer.swift */,
@@ -195,6 +198,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AC6FF10EB30663D9E1E64B27 /* Assets.xcassets in Resources */,
 				61CFEE3BF5820747C25A0569 /* Fonts in Resources */,
 				ACBA3D8DD2D5F7794AA2179E /* SeedData in Resources */,
 			);
