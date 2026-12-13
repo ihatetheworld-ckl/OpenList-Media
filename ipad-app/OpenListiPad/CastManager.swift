@@ -1039,7 +1039,18 @@ final class DLNACastController: ObservableObject {
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
     @Published var volume: Int = 50
+    @Published var isMuted: Bool = false
     @Published var errorMessage: String?
+
+    var statusDisplayText: String {
+        switch transportState.uppercased() {
+        case "PLAYING": return "电视端播放中"
+        case "PAUSED_PLAYBACK": return "已暂停"
+        case "TRANSITIONING": return "电视缓冲中…"
+        case "STOPPED": return "已停止"
+        default: return transportState
+        }
+    }
 
     private let lanSession = CastNetworkUtils.makeDirectLANSession(requestTimeout: 6, resourceTimeout: 15)
     private var pollTask: Task<Void, Never>?
@@ -1106,6 +1117,18 @@ final class DLNACastController: ObservableObject {
            ),
            let parsedVol = Int(Self.extractXMLTag("CurrentVolume", from: volXML) ?? "") {
             volume = max(0, min(100, parsedVol))
+        }
+
+        if let rcURL = device.renderingControlURL,
+           let muteXML = try? await sendSOAP(
+            to: rcURL,
+            serviceType: "urn:schemas-upnp-org:service:RenderingControl:1",
+            action: "GetMute",
+            bodyInner: "<InstanceID>0</InstanceID><Channel>Master</Channel>"
+           ),
+           let rawMute = Self.extractXMLTag("CurrentMute", from: muteXML) {
+            let normalized = rawMute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            isMuted = (normalized == "1" || normalized == "true")
         }
 
         startPolling()
@@ -1175,6 +1198,40 @@ final class DLNACastController: ObservableObject {
         } catch {
             // Non-fatal if TV ignores RenderingControl volume
         }
+    }
+
+    func seekRelative(_ delta: Double) async {
+        let upper = max(duration, currentTime + delta)
+        let target = max(0, min(upper, currentTime + delta))
+        await seek(to: target)
+    }
+
+    func stepVolume(by delta: Int) async {
+        await setVolume(volume + delta)
+    }
+
+    func toggleMute() async {
+        guard let rcURL = activeDevice?.renderingControlURL else { return }
+        let next = !isMuted
+        isMuted = next
+        do {
+            _ = try await sendSOAP(
+                to: rcURL,
+                serviceType: "urn:schemas-upnp-org:service:RenderingControl:1",
+                action: "SetMute",
+                bodyInner: """
+                <InstanceID>0</InstanceID>
+                <Channel>Master</Channel>
+                <DesiredMute>\(next ? 1 : 0)</DesiredMute>
+                """
+            )
+        } catch {
+            // Non-fatal if TV ignores RenderingControl mute
+        }
+    }
+
+    func refreshNow() async {
+        await refreshPositionAndState()
     }
 
     func stop() async {
@@ -1330,6 +1387,7 @@ final class AirPlayCastController: ObservableObject {
     @Published private(set) var isExternalPlaybackActive = false
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
+    @Published var playbackRate: Float = 1.0
     @Published var errorMessage: String?
 
     private var player: AVPlayer?
@@ -1373,7 +1431,7 @@ final class AirPlayCastController: ObservableObject {
                         let cm = CMTime(seconds: startAt, preferredTimescale: 600)
                         await avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
                     }
-                    avPlayer.play()
+                    avPlayer.rate = self.playbackRate
                 case .failed:
                     self.errorMessage = item.error?.localizedDescription ?? "AirPlay 播放器加载失败（若为 MKV 封装格式，建议使用上方 DLNA 投屏）。"
                 default:
@@ -1413,10 +1471,23 @@ final class AirPlayCastController: ObservableObject {
     func togglePlayPause() {
         guard let player else { return }
         if player.rate == 0 {
-            player.play()
+            player.rate = playbackRate
         } else {
             player.pause()
         }
+    }
+
+    func setRate(_ rate: Float) {
+        playbackRate = rate
+        if let player, player.rate != 0 {
+            player.rate = rate
+        }
+    }
+
+    func seekRelative(_ delta: Double) {
+        let upper = max(duration, currentTime + delta)
+        let target = max(0, min(upper, currentTime + delta))
+        seek(to: target)
     }
 
     func seek(to seconds: Double) {
@@ -1463,7 +1534,7 @@ final class AirPlayCastController: ObservableObject {
     }
 }
 
-// MARK: - Unified Cast Control Sheet
+// MARK: - Unified Cast Control Sheet & Dedicated Remote Control Page
 
 struct CastControlSheet: View {
     let item: PlaybackItem
@@ -1480,9 +1551,9 @@ struct CastControlSheet: View {
     @State private var manualHostInput = ""
     @State private var showManualInput = false
     @State private var isProbingManual = false
-    @State private var isScrubbing = false
-    @State private var scrubTime: Double = 0
     @State private var copiedLink = false
+    @State private var showDeviceSwitcher = false
+    @State private var lastCastDeviceForRetry: DLNADevice?
 
     private var fileExt: String {
         ((item.videoPath as NSString).pathExtension).lowercased()
@@ -1503,40 +1574,64 @@ struct CastControlSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                mediaHeaderSection
-
-                if let device = dlna.activeDevice {
-                    dlnaRemoteSection(device: device)
-                } else if airplay.isActive {
-                    airplayRemoteSection
-                }
-
-                dlnaDevicesSection
-                airplaySection
-                directLinkSection
-            }
-            .navigationTitle("电视投屏")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(isCastingActive ? "停止并返回" : "关闭") {
+        Group {
+            if isCastingActive {
+                CastRemoteControlView(
+                    item: item,
+                    relayURL: relayURL,
+                    dlna: dlna,
+                    airplay: airplay,
+                    showDeviceSwitcher: $showDeviceSwitcher,
+                    onRetry: {
+                        Task { await retryCasting() }
+                    },
+                    onSwitchToLocal: {
                         let latestTime = activeCastTime
                         Task {
                             await stopAllCasting()
                             onDismiss(latestTime)
                         }
+                    },
+                    onEndCast: {
+                        Task {
+                            await stopAllCasting()
+                            onDismiss(nil)
+                        }
                     }
+                )
+                .preferredColorScheme(.dark)
+                .transition(.opacity)
+            } else {
+                devicePickerNavigation
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: isCastingActive)
+        .interactiveDismissDisabled(isCastingActive)
+        .sheet(isPresented: $showDeviceSwitcher) {
+            NavigationStack {
+                List {
+                    dlnaDevicesSection
+                    airplaySection
+                    directLinkSection
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if discovery.isScanning {
-                        ProgressView()
-                    } else {
-                        Button {
-                            discovery.startScan()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
+                .navigationTitle("切换投屏设备")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("完成") {
+                            showDeviceSwitcher = false
+                        }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        if discovery.isScanning {
+                            ProgressView()
+                        } else {
+                            Button {
+                                discovery.startScan()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
                         }
                     }
                 }
@@ -1557,6 +1652,40 @@ struct CastControlSheet: View {
                 Task { await dlna.stop() }
             }
             relay.stop()
+        }
+    }
+
+    private var devicePickerNavigation: some View {
+        NavigationStack {
+            List {
+                mediaHeaderSection
+                dlnaDevicesSection
+                airplaySection
+                directLinkSection
+            }
+            .navigationTitle("电视投屏")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") {
+                        Task {
+                            await stopAllCasting()
+                            onDismiss(nil)
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if discovery.isScanning {
+                        ProgressView()
+                    } else {
+                        Button {
+                            discovery.startScan()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1601,203 +1730,14 @@ struct CastControlSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                if let dlnaErr = dlna.errorMessage {
+                    Text(dlnaErr)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
             .padding(.vertical, 4)
-        }
-    }
-
-    private func dlnaRemoteSection(device: DLNADevice) -> some View {
-        Section("正在 DLNA 投屏 · \(device.friendlyName)") {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label(dlna.isPaused ? "已暂停" : "电视端播放中", systemImage: "tv.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(dlna.isPaused ? .orange : .green)
-                    Spacer()
-                    Text(device.host)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(spacing: 4) {
-                    Slider(
-                        value: Binding(
-                            get: { isScrubbing ? scrubTime : dlna.currentTime },
-                            set: { scrubTime = $0 }
-                        ),
-                        in: 0...max(dlna.duration, 1),
-                        onEditingChanged: { editing in
-                            isScrubbing = editing
-                            if !editing {
-                                Task { await dlna.seek(to: scrubTime) }
-                            }
-                        }
-                    )
-                    HStack {
-                        Text(CastNetworkUtils.formatTime(isScrubbing ? scrubTime : dlna.currentTime))
-                        Spacer()
-                        Text(CastNetworkUtils.formatTime(dlna.duration))
-                    }
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                }
-
-                HStack(spacing: 24) {
-                    Spacer()
-                    Button {
-                        Task { await dlna.seek(to: max(0, dlna.currentTime - 15)) }
-                    } label: {
-                        Image(systemName: "gobackward.15")
-                            .font(.title2)
-                    }
-                    .buttonStyle(.borderless)
-
-                    Button {
-                        Task { await dlna.togglePlayPause() }
-                    } label: {
-                        Image(systemName: dlna.isPaused ? "play.circle.fill" : "pause.circle.fill")
-                            .font(.system(size: 44))
-                    }
-                    .buttonStyle(.borderless)
-
-                    Button {
-                        Task { await dlna.seek(to: dlna.currentTime + 15) }
-                    } label: {
-                        Image(systemName: "goforward.15")
-                            .font(.title2)
-                    }
-                    .buttonStyle(.borderless)
-                    Spacer()
-                }
-
-                if device.renderingControlURL != nil {
-                    HStack(spacing: 10) {
-                        Image(systemName: "speaker.wave.1.fill")
-                            .foregroundStyle(.secondary)
-                        Slider(
-                            value: Binding(
-                                get: { Double(dlna.volume) },
-                                set: { dlna.volume = Int($0.rounded()) }
-                            ),
-                            in: 0...100,
-                            step: 2,
-                            onEditingChanged: { editing in
-                                if !editing {
-                                    Task { await dlna.setVolume(dlna.volume) }
-                                }
-                            }
-                        )
-                        Text("\(dlna.volume)%")
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 38, alignment: .trailing)
-                    }
-                }
-
-                if let err = dlna.errorMessage {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                Button(role: .destructive) {
-                    let latest = dlna.currentTime
-                    Task {
-                        await dlna.stop()
-                        onDismiss(latest)
-                    }
-                } label: {
-                    Label("停止投屏并切回本机播放", systemImage: "stop.circle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding(.vertical, 6)
-        }
-    }
-
-    private var airplayRemoteSection: some View {
-        Section("AirPlay 隔空投屏控台") {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label(
-                        airplay.isExternalPlaybackActive ? "已连接到 AirPlay 电视" : "已就绪 · 请点击右侧选择电视",
-                        systemImage: airplay.isExternalPlaybackActive ? "airplayvideo" : "antenna.radiowaves.left.and.right"
-                    )
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(airplay.isExternalPlaybackActive ? .green : .orange)
-                    Spacer()
-                    AirPlayRoutePickerView(tintColor: .systemBlue, activeTintColor: .systemGreen)
-                        .frame(width: 34, height: 34)
-                }
-
-                VStack(spacing: 4) {
-                    Slider(
-                        value: Binding(
-                            get: { isScrubbing ? scrubTime : airplay.currentTime },
-                            set: { scrubTime = $0 }
-                        ),
-                        in: 0...max(airplay.duration, 1),
-                        onEditingChanged: { editing in
-                            isScrubbing = editing
-                            if !editing {
-                                airplay.seek(to: scrubTime)
-                            }
-                        }
-                    )
-                    HStack {
-                        Text(CastNetworkUtils.formatTime(isScrubbing ? scrubTime : airplay.currentTime))
-                        Spacer()
-                        Text(CastNetworkUtils.formatTime(airplay.duration))
-                    }
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                }
-
-                HStack(spacing: 24) {
-                    Spacer()
-                    Button {
-                        airplay.seek(to: max(0, airplay.currentTime - 15))
-                    } label: {
-                        Image(systemName: "gobackward.15")
-                            .font(.title2)
-                    }
-                    .buttonStyle(.borderless)
-
-                    Button {
-                        airplay.togglePlayPause()
-                    } label: {
-                        Image(systemName: airplay.isPaused ? "play.circle.fill" : "pause.circle.fill")
-                            .font(.system(size: 44))
-                    }
-                    .buttonStyle(.borderless)
-
-                    Button {
-                        airplay.seek(to: airplay.currentTime + 15)
-                    } label: {
-                        Image(systemName: "goforward.15")
-                            .font(.title2)
-                    }
-                    .buttonStyle(.borderless)
-                    Spacer()
-                }
-
-                if let err = airplay.errorMessage {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                Button(role: .destructive) {
-                    let latest = airplay.currentTime
-                    airplay.stop()
-                    onDismiss(latest)
-                } label: {
-                    Label("停止 AirPlay 并切回本机播放", systemImage: "stop.circle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding(.vertical, 6)
         }
     }
 
@@ -1817,7 +1757,12 @@ struct CastControlSheet: View {
 
             ForEach(discovery.devices) { device in
                 Button {
-                    Task { await castToDLNA(device) }
+                    Task {
+                        await castToDLNA(device)
+                        if dlna.activeDevice != nil {
+                            showDeviceSwitcher = false
+                        }
+                    }
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "tv")
@@ -1888,7 +1833,12 @@ struct CastControlSheet: View {
         Section {
             HStack(spacing: 12) {
                 Button {
-                    Task { await startAirPlayCast() }
+                    Task {
+                        await startAirPlayCast()
+                        if airplay.isActive {
+                            showDeviceSwitcher = false
+                        }
+                    }
                 } label: {
                     Label(
                         airplay.isActive ? "重新加载 AirPlay 流" : "启动 AirPlay 隔空投屏",
@@ -1907,7 +1857,7 @@ struct CastControlSheet: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else {
-                Text("点击「启动 AirPlay 隔空投屏」后，点击右侧隔空播放图标选择 Apple TV 或支持 AirPlay 的电视。")
+                Text("点击「启动 AirPlay 隔空投屏」后，将进入专属投屏遥控器界面并可选择 Apple TV 或 AirPlay 电视。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1957,8 +1907,10 @@ struct CastControlSheet: View {
             airplay.stop()
         }
         let startAt = activeCastTime ?? initialTime
+        lastCastDeviceForRetry = device
         do {
             try await dlna.startCasting(item: item, relayURL: url, to: device, startAt: startAt)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             dlna.errorMessage = "投屏失败：\(error.localizedDescription)"
         }
@@ -1974,6 +1926,15 @@ struct CastControlSheet: View {
             await dlna.stop()
         }
         airplay.start(item: item, relayURL: url, startAt: startAt)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    private func retryCasting() async {
+        if let device = dlna.activeDevice ?? lastCastDeviceForRetry {
+            await castToDLNA(device)
+        } else if airplay.isActive {
+            await startAirPlayCast()
+        }
     }
 
     private func probeManualHost() async {
@@ -1983,6 +1944,9 @@ struct CastControlSheet: View {
             let device = try await discovery.probeManual(input: manualHostInput)
             showManualInput = false
             await castToDLNA(device)
+            if dlna.activeDevice != nil {
+                showDeviceSwitcher = false
+            }
         } catch {
             dlna.errorMessage = error.localizedDescription
         }
@@ -1992,5 +1956,658 @@ struct CastControlSheet: View {
         airplay.stop()
         await dlna.stop()
         relay.stop()
+    }
+}
+
+// MARK: - Dedicated Cinema Cast Remote Control View
+
+struct CastRemoteControlView: View {
+    let item: PlaybackItem
+    let relayURL: URL?
+    @ObservedObject var dlna: DLNACastController
+    @ObservedObject var airplay: AirPlayCastController
+    @Binding var showDeviceSwitcher: Bool
+    let onRetry: () -> Void
+    let onSwitchToLocal: () -> Void
+    let onEndCast: () -> Void
+
+    @State private var isScrubbing = false
+    @State private var scrubTime: Double = 0
+    @State private var pulseActive = false
+    @State private var isBusyEnding = false
+
+    private let quickSeekOffsets: [(label: String, seconds: Double)] = [
+        ("-30s", -30),
+        ("-15s", -15),
+        ("+15s", 15),
+        ("+30s", 30),
+        ("+90s 跳片头", 90),
+    ]
+
+    private let airplayRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+    private var isDLNA: Bool { dlna.activeDevice != nil }
+
+    private var currentTime: Double {
+        isDLNA ? dlna.currentTime : airplay.currentTime
+    }
+
+    private var duration: Double {
+        isDLNA ? dlna.duration : airplay.duration
+    }
+
+    private var isPaused: Bool {
+        isDLNA ? dlna.isPaused : airplay.isPaused
+    }
+
+    private var activeError: String? {
+        isDLNA ? dlna.errorMessage : airplay.errorMessage
+    }
+
+    private var fileExt: String {
+        ((item.videoPath as NSString).pathExtension).lowercased()
+    }
+
+    private var resolvedMetadata: MediaMetadata? {
+        let nsPath = item.videoPath as NSString
+        let parent = nsPath.deletingLastPathComponent
+        let grandParent = (parent as NSString).deletingLastPathComponent
+        for path in [item.videoPath, parent, grandParent] where !path.isEmpty && path != "/" {
+            if let meta = MediaMetadataStore.shared.metadata(for: path), meta.matched {
+                return meta
+            }
+        }
+        return nil
+    }
+
+    private var displayTitle: String {
+        if let meta = resolvedMetadata, let title = meta.title, !title.isEmpty {
+            return title
+        }
+        return item.title
+    }
+
+    private var fileSubtitle: String? {
+        guard let meta = resolvedMetadata, let title = meta.title, !title.isEmpty, title != item.title else {
+            return nil
+        }
+        return item.title
+    }
+
+    private var protocolBadgeText: String {
+        isDLNA ? "DLNA" : "AirPlay"
+    }
+
+    private var deviceDisplayName: String {
+        if let dev = dlna.activeDevice {
+            return dev.friendlyName
+        }
+        return airplay.isExternalPlaybackActive ? "AirPlay 电视" : "等待选择 AirPlay 电视"
+    }
+
+    private var statusSummaryText: String {
+        if let dev = dlna.activeDevice {
+            return "\(dlna.statusDisplayText) · \(dev.host)"
+        }
+        if airplay.isExternalPlaybackActive {
+            return isPaused ? "已暂停" : "AirPlay 隔空播放中"
+        }
+        return "点击卡片右侧 AirPlay 图标选择接收设备"
+    }
+
+    private var statusDotColor: Color {
+        if isDLNA {
+            if dlna.isConnecting { return .yellow }
+            return isPaused ? .orange : .green
+        }
+        return airplay.isExternalPlaybackActive ? (isPaused ? .orange : .green) : .yellow
+    }
+
+    var body: some View {
+        ZStack {
+            atmosphericBackground
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 20) {
+                    topBar
+                    nowPlayingCard
+
+                    if let error = activeError {
+                        errorBanner(error)
+                    }
+
+                    timelineSection
+                    transportSection
+
+                    if let dev = dlna.activeDevice, dev.renderingControlURL != nil {
+                        dlnaVolumeCard
+                    }
+
+                    bottomDock
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 24)
+            }
+        }
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
+                pulseActive = true
+            }
+        }
+    }
+
+    // MARK: - Background
+
+    private var atmosphericBackground: some View {
+        GeometryReader { geo in
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.06, green: 0.09, blue: 0.16),
+                        Color(red: 0.04, green: 0.05, blue: 0.09),
+                        Color.black,
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                if let imagePath = resolvedMetadata?.backdrop_path ?? resolvedMetadata?.poster_path {
+                    CachedRemoteImage(relativePath: imagePath, contentMode: .fill) {
+                        Color.clear
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .blur(radius: 42)
+                    .opacity(0.32)
+                    .clipped()
+                }
+
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.45),
+                        Color.black.opacity(0.72),
+                        Color.black.opacity(0.92),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    // MARK: - Top Bar
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(pulseActive && !isPaused ? 1.25 : 0.9)
+                    .opacity(pulseActive && !isPaused ? 1.0 : 0.75)
+
+                Text(protocolBadgeText)
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.16), in: Capsule())
+                    .foregroundStyle(.white)
+
+                Text(deviceDisplayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.white.opacity(0.1), in: Capsule())
+
+            Spacer(minLength: 4)
+
+            if isDLNA {
+                Button {
+                    triggerLightHaptic()
+                    Task { await dlna.refreshNow() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.white.opacity(0.12), in: Circle())
+                }
+            }
+
+            Button {
+                triggerLightHaptic()
+                showDeviceSwitcher = true
+            } label: {
+                Label("切换设备", systemImage: "tv.and.mediabox")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+        }
+    }
+
+    // MARK: - Now Playing Media Card
+
+    private var nowPlayingCard: some View {
+        HStack(alignment: .center, spacing: 14) {
+            CachedRemoteImage(relativePath: resolvedMetadata?.poster_path, contentMode: .fill) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                    Image(systemName: "film.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+            }
+            .frame(width: 56, height: 82)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
+            )
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(displayTitle)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+
+                if let fileSubtitle {
+                    Text(fileSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+
+                Text(statusSummaryText)
+                    .font(.caption)
+                    .foregroundStyle(statusDotColor)
+                    .lineLimit(1)
+
+                HStack(spacing: 8) {
+                    if !fileExt.isEmpty {
+                        Text(fileExt.uppercased())
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                    if item.fileSize > 0 {
+                        Text(ByteCountFormatter.string(fromByteCount: item.fileSize, countStyle: .file))
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                    if let relayURL, let host = relayURL.host, let port = relayURL.port {
+                        Label("\(host):\(port)", systemImage: "wifi")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.white.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            if !isDLNA {
+                Spacer(minLength: 4)
+                AirPlayRoutePickerView(tintColor: .white, activeTintColor: .systemGreen)
+                    .frame(width: 38, height: 38)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Error Banner
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("重新推送") {
+                triggerLightHaptic()
+                onRetry()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(Color.red.opacity(0.22), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.red.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Timeline & Quick Seek
+
+    private var timelineSection: some View {
+        let shownTime = isScrubbing ? scrubTime : currentTime
+        let total = max(duration, 1)
+        let remaining = max(0, duration - shownTime)
+
+        return VStack(spacing: 12) {
+            VStack(spacing: 6) {
+                Slider(
+                    value: Binding(
+                        get: { min(shownTime, total) },
+                        set: { scrubTime = $0 }
+                    ),
+                    in: 0...total,
+                    onEditingChanged: { editing in
+                        isScrubbing = editing
+                        if !editing {
+                            triggerLightHaptic()
+                            seekAbsolute(scrubTime)
+                        }
+                    }
+                )
+                .tint(.white)
+
+                HStack {
+                    Text(CastNetworkUtils.formatTime(shownTime))
+                    Spacer()
+                    if duration > 0 {
+                        Text("-\(CastNetworkUtils.formatTime(remaining))")
+                            .foregroundStyle(.white.opacity(0.55))
+                        Spacer()
+                    }
+                    Text(CastNetworkUtils.formatTime(duration))
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.78))
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(quickSeekOffsets, id: \.label) { preset in
+                        Button {
+                            triggerLightHaptic()
+                            seekBy(preset.seconds)
+                        } label: {
+                            Text(preset.label)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.white.opacity(0.11), in: Capsule())
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    // MARK: - Center Tactile Remote Controls
+
+    private var transportSection: some View {
+        HStack(spacing: 16) {
+            // Restart from beginning
+            Button {
+                triggerLightHaptic()
+                seekAbsolute(0)
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .frame(width: 44, height: 44)
+                        .background(Color.white.opacity(0.1), in: Circle())
+                    Text("重播")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+            }
+
+            // Rewind 15s
+            Button {
+                triggerLightHaptic()
+                seekBy(-15)
+            } label: {
+                Image(systemName: "gobackward.15")
+                    .font(.system(size: 23, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 54, height: 54)
+                    .background(Color.white.opacity(0.14), in: Circle())
+            }
+
+            // Hero Play / Pause
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                togglePlayPause()
+            } label: {
+                Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundStyle(.black)
+                    .frame(width: 74, height: 74)
+                    .background(Color.white, in: Circle())
+                    .shadow(color: .white.opacity(0.22), radius: 14, y: 4)
+            }
+
+            // Forward 15s
+            Button {
+                triggerLightHaptic()
+                seekBy(15)
+            } label: {
+                Image(systemName: "goforward.15")
+                    .font(.system(size: 23, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 54, height: 54)
+                    .background(Color.white.opacity(0.14), in: Circle())
+            }
+
+            // Secondary right action: DLNA mute / AirPlay rate / Switch device
+            if let dev = dlna.activeDevice, dev.renderingControlURL != nil {
+                Button {
+                    triggerLightHaptic()
+                    Task { await dlna.toggleMute() }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: dlna.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(dlna.isMuted ? .orange : .white.opacity(0.88))
+                            .frame(width: 44, height: 44)
+                            .background(Color.white.opacity(0.1), in: Circle())
+                        Text(dlna.isMuted ? "已静音" : "静音")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                }
+            } else if !isDLNA {
+                Menu {
+                    ForEach(airplayRates, id: \.self) { rate in
+                        Button {
+                            triggerLightHaptic()
+                            airplay.setRate(rate)
+                        } label: {
+                            HStack {
+                                Text(String(format: "%.2g×", rate))
+                                if abs(airplay.playbackRate - rate) < 0.01 {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        Text(String(format: "%.2g×", airplay.playbackRate))
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 44, height: 44)
+                            .background(Color.white.opacity(0.1), in: Circle())
+                        Text("倍速")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                }
+            } else {
+                Button {
+                    triggerLightHaptic()
+                    showDeviceSwitcher = true
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "tv.and.mediabox")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .frame(width: 44, height: 44)
+                            .background(Color.white.opacity(0.1), in: Circle())
+                        Text("换设备")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - DLNA TV Volume Card
+
+    private var dlnaVolumeCard: some View {
+        HStack(spacing: 12) {
+            Button {
+                triggerLightHaptic()
+                Task { await dlna.toggleMute() }
+            } label: {
+                Image(systemName: dlna.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.body)
+                    .foregroundStyle(dlna.isMuted ? .orange : .white.opacity(0.85))
+                    .frame(width: 28)
+            }
+
+            Button {
+                triggerLightHaptic()
+                Task { await dlna.stepVolume(by: -5) }
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+
+            Slider(
+                value: Binding(
+                    get: { Double(dlna.volume) },
+                    set: { dlna.volume = Int($0.rounded()) }
+                ),
+                in: 0...100,
+                step: 2,
+                onEditingChanged: { editing in
+                    if !editing {
+                        Task { await dlna.setVolume(dlna.volume) }
+                    }
+                }
+            )
+            .tint(.white)
+
+            Button {
+                triggerLightHaptic()
+                Task { await dlna.stepVolume(by: 5) }
+            } label: {
+                Image(systemName: "plus.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+
+            Text("\(dlna.volume)%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.75))
+                .frame(width: 38, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - Bottom Action Dock
+
+    private var bottomDock: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Button {
+                    guard !isBusyEnding else { return }
+                    isBusyEnding = true
+                    triggerLightHaptic()
+                    onSwitchToLocal()
+                } label: {
+                    Label("切回本机继续看", systemImage: "iphone.and.arrow.forward")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.white.opacity(0.18))
+                .foregroundStyle(.white)
+                .disabled(isBusyEnding)
+
+                Button(role: .destructive) {
+                    guard !isBusyEnding else { return }
+                    isBusyEnding = true
+                    triggerLightHaptic()
+                    onEndCast()
+                } label: {
+                    Label("结束投屏", systemImage: "stop.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .disabled(isBusyEnding)
+            }
+
+            Text("手机屏幕已防休眠 · 请保持 OpenList 留在前台以维持局域网原画传输")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.5))
+                .multilineTextAlignment(.center)
+        }
+        .padding(.top, 4)
+    }
+
+    // MARK: - Actions
+
+    private func togglePlayPause() {
+        if isDLNA {
+            Task { await dlna.togglePlayPause() }
+        } else {
+            airplay.togglePlayPause()
+        }
+    }
+
+    private func seekAbsolute(_ seconds: Double) {
+        if isDLNA {
+            Task { await dlna.seek(to: seconds) }
+        } else {
+            airplay.seek(to: seconds)
+        }
+    }
+
+    private func seekBy(_ delta: Double) {
+        if isDLNA {
+            Task { await dlna.seekRelative(delta) }
+        } else {
+            airplay.seekRelative(delta)
+        }
+    }
+
+    private func triggerLightHaptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 }
