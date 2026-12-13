@@ -113,6 +113,41 @@ enum CastNetworkUtils {
         return max(0, h * 3600 + m * 60 + s)
     }
 
+    enum ByteRangeParseResult {
+        case none
+        case valid(start: Int64, end: Int64)
+        case invalid
+    }
+
+    static func parseByteRange(_ rawHeader: String?, fileSize: Int64) -> ByteRangeParseResult {
+        guard let rawHeader else { return .none }
+        let trimmed = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .none }
+        guard fileSize > 0 else { return .invalid }
+        guard trimmed.lowercased().hasPrefix("bytes=") else { return .invalid }
+
+        let specList = String(trimmed.dropFirst("bytes=".count))
+        let firstSpec = specList.split(separator: ",", maxSplits: 1).first.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let dash = firstSpec.firstIndex(of: "-") else { return .invalid }
+
+        let startPart = String(firstSpec[..<dash]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let endPart = String(firstSpec[firstSpec.index(after: dash)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if startPart.isEmpty {
+            guard !endPart.isEmpty, let suffixLen = Int64(endPart), suffixLen > 0 else { return .invalid }
+            let start = max(0, fileSize - suffixLen)
+            return .valid(start: start, end: fileSize - 1)
+        }
+
+        guard let start = Int64(startPart), start >= 0, start < fileSize else { return .invalid }
+        if endPart.isEmpty {
+            return .valid(start: start, end: fileSize - 1)
+        }
+        guard let rawEnd = Int64(endPart), rawEnd >= start else { return .invalid }
+        return .valid(start: start, end: min(rawEnd, fileSize - 1))
+    }
+
     static func asciiHTTPReason(for statusCode: Int) -> String {
         switch statusCode {
         case 200: return "OK"
@@ -238,12 +273,157 @@ final class RelayTelemetry: ObservableObject {
     }
 }
 
+private actor RelayChunkCache {
+    static let chunkSize: Int64 = 2_097_152 // 2 MB per chunk
+    static let maxCachedChunks: Int = 8     // 16 MB hard cap in RAM (2 pinned + 6 sliding read-ahead)
+
+    let upstreamURL: URL
+    let fileSize: Int64
+    let lastChunkIndex: Int
+    private let pinnedChunks: Set<Int>
+    private let session: URLSession
+
+    private var chunks: [Int: Data] = [:]
+    private var lruOrder: [Int] = []
+    private var inFlight: [Int: Task<Data, Error>] = [:]
+    private var isClosed = false
+
+    init(upstreamURL: URL, fileSize: Int64) {
+        self.upstreamURL = upstreamURL
+        self.fileSize = fileSize
+        let lastIdx = max(0, Int((max(1, fileSize) - 1) / Self.chunkSize))
+        self.lastChunkIndex = lastIdx
+        self.pinnedChunks = lastIdx > 0 ? [0, lastIdx] : [0]
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 60
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func invalidate() {
+        isClosed = true
+        for task in inFlight.values {
+            task.cancel()
+        }
+        inFlight.removeAll()
+        chunks.removeAll()
+        lruOrder.removeAll()
+        session.invalidateAndCancel()
+    }
+
+    func prewarmHeadAndTail() {
+        guard !isClosed else { return }
+        _ = startFetchIfNeeded(index: 0)
+        if lastChunkIndex > 0 {
+            _ = startFetchIfNeeded(index: lastChunkIndex)
+        }
+    }
+
+    func prefetchAhead(fromChunk startChunk: Int, count: Int = 3) {
+        guard !isClosed, startChunk <= lastChunkIndex else { return }
+        let upper = min(lastChunkIndex, startChunk + count - 1)
+        for idx in startChunk...upper {
+            if chunks[idx] == nil && inFlight[idx] == nil {
+                _ = startFetchIfNeeded(index: idx)
+            }
+        }
+    }
+
+    func chunk(index: Int) async throws -> Data {
+        guard !isClosed else { throw CancellationError() }
+        if let cached = chunks[index] {
+            touchLRU(index)
+            return cached
+        }
+        let task = startFetchIfNeeded(index: index)
+        return try await task.value
+    }
+
+    private func startFetchIfNeeded(index: Int) -> Task<Data, Error> {
+        if let existing = inFlight[index] {
+            return existing
+        }
+        let chunkStart = Int64(index) * Self.chunkSize
+        let chunkEnd = min(fileSize - 1, chunkStart + Self.chunkSize - 1)
+        let upstreamURL = self.upstreamURL
+        let session = self.session
+
+        let task = Task<Data, Error> {
+            var req = URLRequest(url: upstreamURL, timeoutInterval: 15)
+            req.httpMethod = "GET"
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            req.setValue("bytes=\(chunkStart)-\(chunkEnd)", forHTTPHeaderField: "Range")
+
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == 206 || http.statusCode == 200 else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 502
+                throw OpenListError("上游分块读取失败 HTTP \(code)")
+            }
+            let expected = Int(chunkEnd - chunkStart + 1)
+            if http.statusCode == 200 && data.count > expected && Int(chunkStart) < data.count {
+                let sliceEnd = min(data.count, Int(chunkStart) + expected)
+                return data.subdata(in: Int(chunkStart)..<sliceEnd)
+            }
+            return data
+        }
+
+        inFlight[index] = task
+        Task {
+            do {
+                let data = try await task.value
+                self.finishFetch(index: index, data: data)
+            } catch {
+                self.clearInFlight(index: index)
+            }
+        }
+        return task
+    }
+
+    private func finishFetch(index: Int, data: Data) {
+        inFlight.removeValue(forKey: index)
+        guard !isClosed, !data.isEmpty else { return }
+        chunks[index] = data
+        touchLRU(index)
+        evictIfNeeded()
+    }
+
+    private func clearInFlight(index: Int) {
+        inFlight.removeValue(forKey: index)
+    }
+
+    private func touchLRU(_ index: Int) {
+        lruOrder.removeAll(where: { $0 == index })
+        lruOrder.append(index)
+    }
+
+    private func evictIfNeeded() {
+        while chunks.count > Self.maxCachedChunks {
+            if let victimIdx = lruOrder.firstIndex(where: { !pinnedChunks.contains($0) }) {
+                let victim = lruOrder.remove(at: victimIdx)
+                chunks.removeValue(forKey: victim)
+            } else if let fallback = lruOrder.first {
+                lruOrder.removeFirst()
+                chunks.removeValue(forKey: fallback)
+            } else {
+                break
+            }
+        }
+    }
+}
+
 private struct RelayTarget {
     let item: PlaybackItem
     let upstreamPath: String
     let fileSize: Int64
     let extensionHint: String
     let externalRedirectURL: URL?
+    let chunkCache: RelayChunkCache?
 }
 
 private final class UpstreamProbeDelegate: NSObject, URLSessionTaskDelegate {
@@ -311,13 +491,28 @@ final class LANMediaCastRelay {
         let query = comps?.percentEncodedQuery
         let upstreamPath = (query != nil && !query!.isEmpty) ? "\(encodedPath)?\(query!)" : encodedPath
 
+        var newCache: RelayChunkCache?
+        if probe.fileSize > 0 && probe.externalRedirectURL == nil {
+            let cache = RelayChunkCache(upstreamURL: probe.finalLocalURL, fileSize: probe.fileSize)
+            newCache = cache
+            Task.detached(priority: .userInitiated) {
+                await cache.prewarmHeadAndTail()
+            }
+        }
+
         let target = RelayTarget(
             item: item,
             upstreamPath: upstreamPath,
             fileSize: probe.fileSize,
             extensionHint: ext,
-            externalRedirectURL: probe.externalRedirectURL
+            externalRedirectURL: probe.externalRedirectURL,
+            chunkCache: newCache
         )
+
+        let previousCacheToInvalidate: RelayChunkCache? = stateLock.withLock {
+            let prev = currentTarget?.chunkCache
+            return prev
+        }
 
         if let listener, let port = boundPort, hostIP == wifiIP, listener.state == .ready {
             let newToken = Self.generateToken()
@@ -325,10 +520,16 @@ final class LANMediaCastRelay {
                 currentTarget = target
                 activeToken = newToken
             }
+            if let previousCacheToInvalidate {
+                Task { await previousCacheToInvalidate.invalidate() }
+            }
             return buildRelayURL(ip: wifiIP, port: port, token: newToken, ext: ext)
         }
 
         stop()
+        if let previousCacheToInvalidate {
+            Task { await previousCacheToInvalidate.invalidate() }
+        }
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
@@ -398,6 +599,7 @@ final class LANMediaCastRelay {
         stateLock.lock()
         let handlers = Array(activeHandlers.values)
         activeHandlers.removeAll()
+        let cacheToInvalidate = currentTarget?.chunkCache
         boundPort = nil
         currentTarget = nil
         activeToken = ""
@@ -405,6 +607,9 @@ final class LANMediaCastRelay {
 
         for handler in handlers {
             handler.cancel()
+        }
+        if let cacheToInvalidate {
+            Task { await cacheToInvalidate.invalidate() }
         }
         counters.resetAll()
     }
@@ -498,6 +703,8 @@ private final class DirectTCPRelayHandler {
 
     private let ioQueue: DispatchQueue
     private var upstreamConn: NWConnection?
+    private var streamTask: Task<Void, Never>?
+    private var pendingSendCompletion: ((Result<Void, Error>) -> Void)?
     private var clientHeaderBuffer = Data()
     private var upstreamHeaderBuffer = Data()
     private var didParseClientRequest = false
@@ -540,9 +747,15 @@ private final class DirectTCPRelayHandler {
         isClosed = true
         let up = upstreamConn
         upstreamConn = nil
+        let task = streamTask
+        streamTask = nil
+        let pendingSend = pendingSendCompletion
+        pendingSendCompletion = nil
         closeLock.unlock()
 
         if alreadyClosed { return }
+        pendingSend?(.failure(CancellationError()))
+        task?.cancel()
         up?.cancel()
         clientConn.cancel()
         onFinished(id)
@@ -612,6 +825,19 @@ private final class DirectTCPRelayHandler {
         let rawTarget = String(parts[1])
         requestMethod = method
 
+        if method == "OPTIONS" {
+            let header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Allow: GET, HEAD, OPTIONS\r\n" +
+                "Accept-Ranges: bytes\r\n" +
+                "Content-Length: 0\r\n" +
+                "Connection: close\r\n\r\n"
+            clientConn.send(content: Data(header.utf8), isComplete: true, completion: .contentProcessed { [weak self] _ in
+                self?.cancel()
+            })
+            return
+        }
+
         guard method == "GET" || method == "HEAD" else {
             sendSimpleError(status: 405)
             return
@@ -650,8 +876,94 @@ private final class DirectTCPRelayHandler {
         }
 
         targetInfo = target
+        let mimeType = CastNetworkUtils.mimeType(for: "video.\(target.extensionHint)")
+
+        // Always serve HEAD locally when fileSize is known (OpenList /p/ rejects HEAD with HTTP 500!)
+        if method == "HEAD", target.fileSize > 0 {
+            let rangeResult = CastNetworkUtils.parseByteRange(clientHeaders["range"], fileSize: target.fileSize)
+            switch rangeResult {
+            case .invalid:
+                sendRangeNotSatisfiable(fileSize: target.fileSize)
+            case .none:
+                let header = buildDLNAHeaders(
+                    statusCode: 200,
+                    contentType: mimeType,
+                    contentLength: target.fileSize,
+                    contentRange: nil
+                )
+                clientConn.send(content: header, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                    self?.cancel()
+                })
+            case .valid(let start, let end):
+                let len = end - start + 1
+                let header = buildDLNAHeaders(
+                    statusCode: 206,
+                    contentType: mimeType,
+                    contentLength: len,
+                    contentRange: "bytes \(start)-\(end)/\(target.fileSize)"
+                )
+                clientConn.send(content: header, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                    self?.cancel()
+                })
+            }
+            return
+        }
+
         watchClientDisconnect()
 
+        // Serve GET via 16 MB parallel read-ahead RelayChunkCache whenever fileSize is known
+        if method == "GET", let cache = target.chunkCache, target.fileSize > 0 {
+            let rangeResult = CastNetworkUtils.parseByteRange(clientHeaders["range"], fileSize: target.fileSize)
+            let rangeStart: Int64
+            let rangeEnd: Int64
+            let statusCode: Int
+            let contentRange: String?
+
+            switch rangeResult {
+            case .invalid:
+                sendRangeNotSatisfiable(fileSize: target.fileSize)
+                return
+            case .none:
+                statusCode = 200
+                rangeStart = 0
+                rangeEnd = target.fileSize - 1
+                contentRange = nil
+            case .valid(let start, let end):
+                statusCode = 206
+                rangeStart = start
+                rangeEnd = end
+                contentRange = "bytes \(start)-\(end)/\(target.fileSize)"
+            }
+
+            let responseLength = rangeEnd - rangeStart + 1
+            let headerData = buildDLNAHeaders(
+                statusCode: statusCode,
+                contentType: mimeType,
+                contentLength: responseLength,
+                contentRange: contentRange
+            )
+
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.streamUsingChunkCache(
+                    cache: cache,
+                    headerData: headerData,
+                    rangeStart: rangeStart,
+                    rangeEnd: rangeEnd
+                )
+            }
+            closeLock.lock()
+            if isClosed {
+                closeLock.unlock()
+                task.cancel()
+                return
+            }
+            streamTask = task
+            closeLock.unlock()
+            return
+        }
+
+        // Fallback raw TCP pipe (when fileSize <= 0)
         var upstreamRequestLines = [
             "\(method) \(target.upstreamPath) HTTP/1.1",
             "Host: 127.0.0.1:5244",
@@ -705,6 +1017,136 @@ private final class DirectTCPRelayHandler {
             }
         }
         upstream.start(queue: ioQueue)
+    }
+
+    private func buildDLNAHeaders(
+        statusCode: Int,
+        contentType: String,
+        contentLength: Int64,
+        contentRange: String?
+    ) -> Data {
+        var lines = [
+            "HTTP/1.1 \(statusCode) \(CastNetworkUtils.asciiHTTPReason(for: statusCode))",
+            "Content-Type: \(contentType)",
+            "Accept-Ranges: bytes",
+            "transferMode.dlna.org: Streaming",
+            "contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+        ]
+        if let contentRange {
+            lines.append("Content-Range: \(contentRange)")
+        }
+        lines.append("Content-Length: \(contentLength)")
+        lines.append("Connection: close")
+        lines.append("")
+        lines.append("")
+        return Data(lines.joined(separator: "\r\n").utf8)
+    }
+
+    private func sendRangeNotSatisfiable(fileSize: Int64) {
+        let header =
+            "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+            "Content-Range: bytes */\(fileSize)\r\n" +
+            "Accept-Ranges: bytes\r\n" +
+            "Content-Length: 0\r\n" +
+            "Connection: close\r\n\r\n"
+        clientConn.send(content: Data(header.utf8), isComplete: true, completion: .contentProcessed { [weak self] _ in
+            self?.cancel()
+        })
+    }
+
+    private func streamUsingChunkCache(
+        cache: RelayChunkCache,
+        headerData: Data,
+        rangeStart: Int64,
+        rangeEnd: Int64
+    ) async {
+        do {
+            try await sendDataAsync(headerData, isComplete: false)
+            var cursor = rangeStart
+            let sliceSize = 262_144
+
+            while cursor <= rangeEnd {
+                if checkClosed() || Task.isCancelled { return }
+                let chunkIdx = Int(cursor / RelayChunkCache.chunkSize)
+                await cache.prefetchAhead(fromChunk: chunkIdx + 1, count: 3)
+                let chunkData = try await cache.chunk(index: chunkIdx)
+                if checkClosed() || Task.isCancelled { return }
+
+                let chunkStartByte = Int64(chunkIdx) * RelayChunkCache.chunkSize
+                let localStart = Int(cursor - chunkStartByte)
+                guard localStart >= 0, localStart < chunkData.count else {
+                    cancel()
+                    return
+                }
+                let availableEndByte = min(rangeEnd, chunkStartByte + Int64(chunkData.count) - 1)
+                let localEndExclusive = Int(availableEndByte - chunkStartByte) + 1
+                guard localEndExclusive > localStart, localEndExclusive <= chunkData.count else {
+                    cancel()
+                    return
+                }
+
+                var offset = localStart
+                while offset < localEndExclusive {
+                    if checkClosed() || Task.isCancelled { return }
+                    let stepEnd = min(localEndExclusive, offset + sliceSize)
+                    let subSlice = chunkData.subdata(in: offset..<stepEnd)
+                    let nextBytePos = chunkStartByte + Int64(stepEnd)
+                    let isFinalSlice = (nextBytePos > rangeEnd)
+                    onBytesSent(Int64(subSlice.count))
+                    try await sendDataAsync(subSlice, isComplete: isFinalSlice)
+                    offset = stepEnd
+                }
+                cursor += Int64(localEndExclusive - localStart)
+            }
+            cancel()
+        } catch {
+            cancel()
+        }
+    }
+
+    private func registerPendingSend(_ completion: @escaping (Result<Void, Error>) -> Void) -> Bool {
+        closeLock.withLock {
+            if isClosed { return false }
+            pendingSendCompletion = completion
+            return true
+        }
+    }
+
+    private func clearPendingSend() {
+        closeLock.withLock {
+            pendingSendCompletion = nil
+        }
+    }
+
+    private func sendDataAsync(_ data: Data, isComplete: Bool) async throws {
+        if checkClosed() || Task.isCancelled {
+            throw CancellationError()
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let finishLock = NSLock()
+            var didFinish = false
+            let finish: (Result<Void, Error>) -> Void = { result in
+                finishLock.withLock {
+                    guard !didFinish else { return }
+                    didFinish = true
+                    continuation.resume(with: result)
+                }
+            }
+
+            guard registerPendingSend(finish) else {
+                finish(.failure(CancellationError()))
+                return
+            }
+
+            clientConn.send(content: data, isComplete: isComplete, completion: .contentProcessed { [weak self] err in
+                self?.clearPendingSend()
+                if let err {
+                    finish(.failure(err))
+                } else {
+                    finish(.success(()))
+                }
+            })
+        }
     }
 
     private func receiveUpstreamHeaders(from upstream: NWConnection) {
@@ -1359,6 +1801,7 @@ final class DLNACastController: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var currentVideoPath: String = ""
     private var lastCloudPushAt: Date = .distantPast
+    private var pendingResumeTime: Double?
 
     func startCasting(
         item: PlaybackItem,
@@ -1370,6 +1813,7 @@ final class DLNACastController: ObservableObject {
         pollTask?.cancel()
         isConnecting = true
         errorMessage = nil
+        pendingResumeTime = nil
         currentVideoPath = item.videoPath
         defer { isConnecting = false }
 
@@ -1410,25 +1854,7 @@ final class DLNACastController: ObservableObject {
         isPaused = false
 
         if startAt >= 5 {
-            // Wait until the TV exits TRANSITIONING and actually enters PLAYING before seeking
-            for _ in 0..<13 {
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                if let infoXML = try? await sendAVTransportSOAP(
-                    to: device.avTransportControlURL,
-                    action: "GetTransportInfo",
-                    bodyInner: "<InstanceID>0</InstanceID>"
-                ),
-                   let state = Self.extractXMLTag("CurrentTransportState", from: infoXML)?.uppercased() {
-                    transportState = state
-                    if state == "PLAYING" {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        break
-                    }
-                }
-            }
-            await seek(to: startAt)
-        } else {
-            transportState = "PLAYING"
+            pendingResumeTime = startAt
         }
 
         if let rcURL = device.renderingControlURL,
@@ -1484,6 +1910,7 @@ final class DLNACastController: ObservableObject {
 
     func seek(to seconds: Double) async {
         guard let device = activeDevice else { return }
+        pendingResumeTime = nil
         let clamped = max(0, seconds)
         let target = CastNetworkUtils.formatHMS(clamped)
         do {
@@ -1560,6 +1987,7 @@ final class DLNACastController: ObservableObject {
     func stop() async {
         pollTask?.cancel()
         pollTask = nil
+        pendingResumeTime = nil
         recordProgress(pushImmediately: true)
         if let device = activeDevice {
             _ = try? await sendAVTransportSOAP(
@@ -1612,6 +2040,13 @@ final class DLNACastController: ObservableObject {
         ), let state = Self.extractXMLTag("CurrentTransportState", from: infoXML) {
             transportState = state
             isPaused = (state == "PAUSED_PLAYBACK" || state == "STOPPED")
+
+            if let resumeAt = pendingResumeTime,
+               state.uppercased() == "PLAYING",
+               duration > 0 {
+                pendingResumeTime = nil
+                await seek(to: resumeAt)
+            }
         }
 
         recordProgress(pushImmediately: false)
@@ -2403,6 +2838,14 @@ struct CastRemoteControlView: View {
         return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel)"
     }
 
+    private var effectiveFileSize: Int64 {
+        telemetry.resolvedFileSize > 0 ? telemetry.resolvedFileSize : item.fileSize
+    }
+
+    private var showRemuxBufferingAdvisory: Bool {
+        isDLNA && effectiveFileSize >= 25_000_000_000 && dlna.transportState.uppercased() == "TRANSITIONING"
+    }
+
     var body: some View {
         ZStack {
             hardwareBackground
@@ -2415,6 +2858,8 @@ struct CastRemoteControlView: View {
 
                     if let err = activeError {
                         errorBanner(err)
+                    } else if showRemuxBufferingAdvisory {
+                        remuxAdvisoryBanner
                     }
 
                     touchpadCard
@@ -2652,6 +3097,27 @@ struct CastRemoteControlView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(Color.red.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    private var remuxAdvisoryBanner: some View {
+        let sizeText = ByteCountFormatter.string(fromByteCount: effectiveFileSize, countStyle: .file)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .padding(.top, 2)
+            Text("当前片源为超大体积原盘（\(sizeText)），Wi-Fi 经手机中继双跳可能受路由器或电视解码性能限制；若持续缓冲建议改选 1080p/普通 4K 版本，或直接在 Apple TV 版 OpenList TV 播放。")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.84))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.orange.opacity(0.36), lineWidth: 1)
         )
     }
 
