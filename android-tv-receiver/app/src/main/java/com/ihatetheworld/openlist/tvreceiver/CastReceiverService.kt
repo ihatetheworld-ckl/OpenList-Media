@@ -16,6 +16,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -179,6 +181,14 @@ class CastReceiverService : Service() {
                     req.method == "GET" && req.path == "/ping" -> {
                         writeHttpResponse(client, 200, "OK", "text/plain; charset=utf-8", "ok".toByteArray())
                     }
+                    req.method == "GET" && req.path == "/tracks" -> {
+                        val json = buildTracksJson()
+                        writeHttpResponse(client, 200, "OK", "application/json; charset=utf-8", json.toByteArray(Charsets.UTF_8))
+                    }
+                    req.method == "POST" && req.path == "/tracks/select" -> {
+                        val respJson = handleTrackSelect(req.body)
+                        writeHttpResponse(client, 200, "OK", "application/json; charset=utf-8", respJson.toByteArray(Charsets.UTF_8))
+                    }
                     req.method == "GET" && req.path == "/description.xml" -> {
                         val xml = buildDeviceDescriptionXml()
                         writeHttpResponse(client, 200, "OK", "text/xml; charset=\"utf-8\"", xml.toByteArray(Charsets.UTF_8))
@@ -322,11 +332,17 @@ class CastReceiverService : Service() {
                 val rawMeta = extractXmlTag(body, "CurrentURIMetaData").orEmpty()
                 val unescapedMeta = unescapeXml(rawMeta)
                 val parsedTitle = extractXmlTag(unescapedMeta, "title")?.let { unescapeXml(it) }?.trim()
+                val rawSubUri = extractXmlTag(unescapedMeta, "CaptionInfoEx")
+                    ?: extractXmlTag(unescapedMeta, "subtitleURL")
+                val subUri = rawSubUri?.let { unescapeXml(it) }?.trim().orEmpty()
+                val subMime = inferSubtitleMimeType(subUri)
 
                 CastPlaybackState.resetPlayback()
                 CastPlaybackState.currentUri = uri
                 CastPlaybackState.currentTitle = if (!parsedTitle.isNullOrEmpty()) parsedTitle else "OpenList 原画投屏"
-                Log.i(TAG, "SetAVTransportURI: uri=$uri title=${CastPlaybackState.currentTitle}")
+                CastPlaybackState.currentSubtitleUri = subUri
+                CastPlaybackState.currentSubtitleMime = subMime
+                Log.i(TAG, "SetAVTransportURI: uri=$uri sub=$subUri title=${CastPlaybackState.currentTitle}")
                 soapEnvelope(serviceType, action, "")
             }
 
@@ -338,7 +354,14 @@ class CastReceiverService : Service() {
                         mainHandler.post { activeCtrl.onPlay() }
                     } else {
                         CastPlaybackState.transportState = "TRANSITIONING"
-                        mainHandler.post { launchPlayerActivity(uri, CastPlaybackState.currentTitle) }
+                        mainHandler.post {
+                            launchPlayerActivity(
+                                uri,
+                                CastPlaybackState.currentTitle,
+                                CastPlaybackState.currentSubtitleUri,
+                                CastPlaybackState.currentSubtitleMime
+                            )
+                        }
                     }
                 }
                 soapEnvelope(serviceType, action, "")
@@ -470,7 +493,59 @@ class CastReceiverService : Service() {
         }
     }
 
-    private fun launchPlayerActivity(uri: String, title: String) {
+    private fun buildTracksJson(): String {
+        val root = JSONObject()
+        val subsArr = JSONArray()
+        for (t in CastPlaybackState.subtitleTracks) {
+            subsArr.put(
+                JSONObject()
+                    .put("index", t.index)
+                    .put("label", t.label)
+                    .put("selected", t.selected)
+            )
+        }
+        val audioArr = JSONArray()
+        for (t in CastPlaybackState.audioTracks) {
+            audioArr.put(
+                JSONObject()
+                    .put("index", t.index)
+                    .put("label", t.label)
+                    .put("selected", t.selected)
+            )
+        }
+        root.put("subtitles", subsArr)
+        root.put("audio", audioArr)
+        return root.toString()
+    }
+
+    private fun handleTrackSelect(body: String): String {
+        return try {
+            val obj = JSONObject(body)
+            val type = obj.optString("type", "")
+            val index = obj.optInt("index", -1)
+            val ctrl = CastPlaybackState.controller
+            if (ctrl != null && (type == "text" || type == "audio")) {
+                mainHandler.post { ctrl.onSelectTrack(type, index) }
+                JSONObject().put("ok", true).toString()
+            } else {
+                JSONObject().put("ok", false).toString()
+            }
+        } catch (_: Throwable) {
+            JSONObject().put("ok", false).toString()
+        }
+    }
+
+    private fun inferSubtitleMimeType(uri: String): String {
+        val clean = uri.substringBefore('?').lowercase()
+        return when {
+            clean.endsWith(".ass") || clean.endsWith(".ssa") -> "text/x-ssa"
+            clean.endsWith(".vtt") -> "text/vtt"
+            clean.endsWith(".srt") -> "application/x-subrip"
+            else -> "application/x-subrip"
+        }
+    }
+
+    private fun launchPlayerActivity(uri: String, title: String, subtitleUri: String, subtitleMime: String) {
         val intent = Intent(this, PlayerActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -479,6 +554,8 @@ class CastReceiverService : Service() {
             )
             putExtra(PlayerActivity.EXTRA_URI, uri)
             putExtra(PlayerActivity.EXTRA_TITLE, title)
+            putExtra(PlayerActivity.EXTRA_SUBTITLE_URI, subtitleUri)
+            putExtra(PlayerActivity.EXTRA_SUBTITLE_MIME, subtitleMime)
         }
         startActivity(intent)
     }

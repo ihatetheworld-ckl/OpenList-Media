@@ -81,6 +81,31 @@ enum CastNetworkUtils {
         }
     }
 
+    static func subtitleMimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "ass", "ssa": return "text/x-ssa"
+        case "vtt": return "text/vtt"
+        default: return "application/x-subrip"
+        }
+    }
+
+    static func normalizedUTF8SubtitleData(from fileURL: URL) -> Data? {
+        guard let raw = try? Data(contentsOf: fileURL), !raw.isEmpty else { return nil }
+        if let utf8 = String(data: raw, encoding: .utf8) {
+            return utf8.data(using: .utf8)
+        }
+        if let utf16 = String(data: raw, encoding: .utf16) {
+            return utf16.data(using: .utf8)
+        }
+        let gbEncoding = CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        )
+        if let gb = String(data: raw, encoding: String.Encoding(rawValue: gbEncoding)) {
+            return gb.data(using: .utf8)
+        }
+        return raw
+    }
+
     static func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite && seconds >= 0 else { return "00:00" }
         let total = Int(seconds)
@@ -424,6 +449,9 @@ private struct RelayTarget {
     let extensionHint: String
     let externalRedirectURL: URL?
     let chunkCache: RelayChunkCache?
+    let subtitleData: Data?
+    let subtitleExt: String?
+    let subtitleMime: String?
 }
 
 private final class UpstreamProbeDelegate: NSObject, URLSessionTaskDelegate {
@@ -464,6 +492,8 @@ final class LANMediaCastRelay {
     private(set) var boundPort: UInt16?
     private(set) var hostIP: String?
     private(set) var activeToken: String = ""
+    private(set) var subtitleRelayURL: URL?
+    private(set) var subtitleExt: String?
     private var currentTarget: RelayTarget?
 
     var relayBaseURL: String? {
@@ -500,13 +530,30 @@ final class LANMediaCastRelay {
             }
         }
 
+        var loadedSubData: Data?
+        var loadedSubExt: String?
+        var loadedSubMime: String?
+        if let subURL = item.subtitleURL,
+           let normalizedSub = CastNetworkUtils.normalizedUTF8SubtitleData(from: subURL) {
+            let rawSubExt = subURL.pathExtension.lowercased().filter {
+                $0.isASCII && ($0.isLetter || $0.isNumber)
+            }
+            let cleanSubExt = rawSubExt.isEmpty ? "srt" : rawSubExt
+            loadedSubData = normalizedSub
+            loadedSubExt = cleanSubExt
+            loadedSubMime = CastNetworkUtils.subtitleMimeType(for: cleanSubExt)
+        }
+
         let target = RelayTarget(
             item: item,
             upstreamPath: upstreamPath,
             fileSize: probe.fileSize,
             extensionHint: ext,
             externalRedirectURL: probe.externalRedirectURL,
-            chunkCache: newCache
+            chunkCache: newCache,
+            subtitleData: loadedSubData,
+            subtitleExt: loadedSubExt,
+            subtitleMime: loadedSubMime
         )
 
         let previousCacheToInvalidate: RelayChunkCache? = stateLock.withLock {
@@ -516,9 +563,12 @@ final class LANMediaCastRelay {
 
         if let listener, let port = boundPort, hostIP == wifiIP, listener.state == .ready {
             let newToken = Self.generateToken()
+            let subURL = loadedSubExt.flatMap { URL(string: "http://\(wifiIP):\(port)/cast/\(newToken)/subtitle.\($0)") }
             stateLock.withLock {
                 currentTarget = target
                 activeToken = newToken
+                subtitleExt = loadedSubExt
+                subtitleRelayURL = subURL
             }
             if let previousCacheToInvalidate {
                 Task { await previousCacheToInvalidate.invalidate() }
@@ -543,6 +593,8 @@ final class LANMediaCastRelay {
             hostIP = wifiIP
             currentTarget = target
             activeToken = newToken
+            subtitleExt = loadedSubExt
+            subtitleRelayURL = nil
         }
 
         let actualPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
@@ -581,8 +633,10 @@ final class LANMediaCastRelay {
             newListener.start(queue: self.listenerQueue)
         }
 
+        let subURL = loadedSubExt.flatMap { URL(string: "http://\(wifiIP):\(actualPort)/cast/\(newToken)/subtitle.\($0)") }
         stateLock.withLock {
             boundPort = actualPort
+            subtitleRelayURL = subURL
         }
 
         if let telemetry {
@@ -603,6 +657,8 @@ final class LANMediaCastRelay {
         boundPort = nil
         currentTarget = nil
         activeToken = ""
+        subtitleRelayURL = nil
+        subtitleExt = nil
         stateLock.unlock()
 
         for handler in handlers {
@@ -852,6 +908,26 @@ private final class DirectTCPRelayHandler {
         let reqPath = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
         guard reqPath.hasPrefix("/cast/\(token)/") else {
             sendSimpleError(status: 403)
+            return
+        }
+
+        if let subExt = target.subtitleExt,
+           let subData = target.subtitleData,
+           let subMime = target.subtitleMime,
+           reqPath == "/cast/\(token)/subtitle.\(subExt)" {
+            let header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: \(subMime); charset=utf-8\r\n" +
+                "Content-Length: \(subData.count)\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Connection: close\r\n\r\n"
+            var packet = Data(header.utf8)
+            if method == "GET" {
+                packet.append(subData)
+            }
+            clientConn.send(content: packet, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                self?.cancel()
+            })
             return
         }
 
@@ -1817,6 +1893,18 @@ private final class BonjourHostCollector {
 
 // MARK: - DLNA SOAP Controller
 
+struct RemoteTrackOption: Identifiable, Hashable, Decodable {
+    let index: Int
+    let label: String
+    let selected: Bool
+    var id: Int { index }
+}
+
+private struct RemoteTracksPayload: Decodable {
+    let subtitles: [RemoteTrackOption]
+    let audio: [RemoteTrackOption]
+}
+
 @MainActor
 final class DLNACastController: ObservableObject {
     @Published private(set) var activeDevice: DLNADevice?
@@ -1827,7 +1915,14 @@ final class DLNACastController: ObservableObject {
     @Published private(set) var duration: Double = 0
     @Published var volume: Int = 50
     @Published var isMuted: Bool = false
+    @Published private(set) var remoteSubtitles: [RemoteTrackOption] = []
+    @Published private(set) var remoteAudioTracks: [RemoteTrackOption] = []
     @Published var errorMessage: String?
+
+    var supportsRemoteTrackControl: Bool {
+        guard let dev = activeDevice else { return false }
+        return dev.manufacturer == "OpenList" || dev.avTransportControlURL.port == 5249
+    }
 
     var statusDisplayText: String {
         switch transportState.uppercased() {
@@ -1850,12 +1945,16 @@ final class DLNACastController: ObservableObject {
         relayURL: URL,
         to device: DLNADevice,
         startAt: Double,
-        fileSize: Int64 = 0
+        fileSize: Int64 = 0,
+        subtitleURL: URL? = nil,
+        subtitleExt: String? = nil
     ) async throws {
         pollTask?.cancel()
         isConnecting = true
         errorMessage = nil
         pendingResumeTime = nil
+        remoteSubtitles = []
+        remoteAudioTracks = []
         currentVideoPath = item.videoPath
         defer { isConnecting = false }
 
@@ -1870,8 +1969,16 @@ final class DLNACastController: ObservableObject {
         let escapedTitle = CastNetworkUtils.xmlEscape(item.title)
         let effectiveSize = fileSize > 0 ? fileSize : item.fileSize
         let sizeAttr = effectiveSize > 0 ? " size=\"\(effectiveSize)\"" : ""
+        let subtitleTag: String
+        if let subtitleURL {
+            let escapedSub = CastNetworkUtils.xmlEscape(subtitleURL.absoluteString)
+            let extAttr = (subtitleExt ?? "srt").lowercased()
+            subtitleTag = "<sec:CaptionInfoEx sec:type=\"\(extAttr)\">\(escapedSub)</sec:CaptionInfoEx><openlist:subtitleURL>\(escapedSub)</openlist:subtitleURL>"
+        } else {
+            subtitleTag = ""
+        }
         let didl = """
-        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/"><item id="0" parentID="-1" restricted="1"><dc:title>\(escapedTitle)</dc:title><upnp:class>object.item.videoItem.movie</upnp:class><res\(sizeAttr) protocolInfo="http-get:*:\(mime):DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000">\(escapedURI)</res></item></DIDL-Lite>
+        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/" xmlns:sec="http://www.sec.co.kr/" xmlns:openlist="urn:openlist:cast:1"><item id="0" parentID="-1" restricted="1"><dc:title>\(escapedTitle)</dc:title><upnp:class>object.item.videoItem.movie</upnp:class><res\(sizeAttr) protocolInfo="http-get:*:\(mime):DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000">\(escapedURI)</res>\(subtitleTag)</item></DIDL-Lite>
         """
         let escapedMeta = CastNetworkUtils.xmlEscape(didl)
 
@@ -2026,10 +2133,50 @@ final class DLNACastController: ObservableObject {
         await refreshPositionAndState()
     }
 
+    func refreshRemoteTracks() async {
+        guard supportsRemoteTrackControl,
+              let dev = activeDevice,
+              let tracksURL = URL(string: "/tracks", relativeTo: dev.locationURL)?.absoluteURL else {
+            return
+        }
+        do {
+            var req = URLRequest(url: tracksURL, timeoutInterval: 4)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let (data, response) = try await lanSession.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let payload = try JSONDecoder().decode(RemoteTracksPayload.self, from: data)
+            remoteSubtitles = payload.subtitles
+            remoteAudioTracks = payload.audio
+        } catch {
+            // Non-fatal while TV player is still initializing tracks
+        }
+    }
+
+    func selectRemoteTrack(type: String, index: Int) async {
+        guard supportsRemoteTrackControl,
+              let dev = activeDevice,
+              let selectURL = URL(string: "/tracks/select", relativeTo: dev.locationURL)?.absoluteURL else {
+            return
+        }
+        do {
+            var req = URLRequest(url: selectURL, timeoutInterval: 4)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["type": type, "index": index])
+            _ = try await lanSession.data(for: req)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            await refreshRemoteTracks()
+        } catch {
+            errorMessage = "切换轨道失败：\(error.localizedDescription)"
+        }
+    }
+
     func stop() async {
         pollTask?.cancel()
         pollTask = nil
         pendingResumeTime = nil
+        remoteSubtitles = []
+        remoteAudioTracks = []
         recordProgress(pushImmediately: true)
         if let device = activeDevice {
             _ = try? await sendAVTransportSOAP(
@@ -2089,6 +2236,10 @@ final class DLNACastController: ObservableObject {
                 pendingResumeTime = nil
                 await seek(to: resumeAt)
             }
+        }
+
+        if supportsRemoteTrackControl {
+            await refreshRemoteTracks()
         }
 
         recordProgress(pushImmediately: false)
@@ -2348,6 +2499,7 @@ struct CastControlSheet: View {
 
     @State private var relay = LANMediaCastRelay()
     @State private var relayURL: URL?
+    @State private var subtitleRelayURL: URL?
     @State private var relayError: String?
     @State private var manualHostInput = ""
     @State private var showManualInput = false
@@ -2380,6 +2532,7 @@ struct CastControlSheet: View {
                 CastRemoteControlView(
                     item: item,
                     relayURL: relayURL,
+                    hasSyncedSubtitle: subtitleRelayURL != nil,
                     dlna: dlna,
                     airplay: airplay,
                     telemetry: telemetry,
@@ -2695,6 +2848,7 @@ struct CastControlSheet: View {
     private func prepareRelay() async {
         do {
             relayURL = try await relay.start(for: item, telemetry: telemetry)
+            subtitleRelayURL = relay.subtitleRelayURL
             relayError = nil
         } catch {
             relayError = error.localizedDescription
@@ -2718,7 +2872,9 @@ struct CastControlSheet: View {
                 relayURL: url,
                 to: device,
                 startAt: startAt,
-                fileSize: effectiveSize
+                fileSize: effectiveSize,
+                subtitleURL: subtitleRelayURL,
+                subtitleExt: relay.subtitleExt
             )
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
@@ -2780,6 +2936,7 @@ private enum RemotePadDragAxis {
 struct CastRemoteControlView: View {
     let item: PlaybackItem
     let relayURL: URL?
+    let hasSyncedSubtitle: Bool
     @ObservedObject var dlna: DLNACastController
     @ObservedObject var airplay: AirPlayCastController
     @ObservedObject var telemetry: RelayTelemetry
@@ -2872,12 +3029,14 @@ struct CastRemoteControlView: View {
         }
 
         if let speed = telemetry.formattedSpeed {
-            return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel) · \(speed)"
+            let subTag = hasSyncedSubtitle ? " · 字幕同步" : ""
+            return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel) · \(speed)\(subTag)"
         }
         if telemetry.activeConnections > 0 && !isPaused {
             return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel) · 缓冲传输中…"
         }
-        return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel)"
+        let subTag = (isDLNA && hasSyncedSubtitle) ? " · 含外挂字幕" : ""
+        return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel)\(subTag)"
     }
 
     private var effectiveFileSize: Int64 {
@@ -2918,6 +3077,9 @@ struct CastRemoteControlView: View {
         .onAppear {
             withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
                 pulseActive = true
+            }
+            if dlna.supportsRemoteTrackControl {
+                Task { await dlna.refreshRemoteTracks() }
             }
         }
         .onDisappear {
@@ -3469,6 +3631,81 @@ struct CastRemoteControlView: View {
 
     private var footerBar: some View {
         VStack(spacing: 10) {
+            if dlna.supportsRemoteTrackControl {
+                HStack(spacing: 10) {
+                    Menu {
+                        Button {
+                            triggerLightHaptic()
+                            Task { await dlna.selectRemoteTrack(type: "text", index: -1) }
+                        } label: {
+                            HStack {
+                                Text("关闭字幕")
+                                if !dlna.remoteSubtitles.contains(where: \.selected) {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        ForEach(dlna.remoteSubtitles) { track in
+                            Button {
+                                triggerLightHaptic()
+                                Task { await dlna.selectRemoteTrack(type: "text", index: track.index) }
+                            } label: {
+                                HStack {
+                                    Text(track.label)
+                                    if track.selected {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            dlna.remoteSubtitles.first(where: \.selected)?.label ?? "字幕",
+                            systemImage: "captions.bubble"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color(white: 0.16), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+                    }
+
+                    if !dlna.remoteAudioTracks.isEmpty {
+                        Menu {
+                            ForEach(dlna.remoteAudioTracks) { track in
+                                Button {
+                                    triggerLightHaptic()
+                                    Task { await dlna.selectRemoteTrack(type: "audio", index: track.index) }
+                                } label: {
+                                    HStack {
+                                        Text(track.label)
+                                        if track.selected {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(
+                                dlna.remoteAudioTracks.first(where: \.selected)?.label ?? "音轨",
+                                systemImage: "waveform"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color(white: 0.16), in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+                        }
+                    }
+                }
+            }
+
             HStack(spacing: 10) {
                 if supportsDLNAVolume {
                     Button {

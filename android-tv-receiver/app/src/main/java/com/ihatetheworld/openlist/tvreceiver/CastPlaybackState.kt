@@ -2,22 +2,34 @@ package com.ihatetheworld.openlist.tvreceiver
 
 import java.util.Locale
 
+data class RemoteTrackInfo(
+    val index: Int,
+    val label: String,
+    val selected: Boolean,
+)
+
 interface CastPlayerController {
     fun onPlay()
     fun onPause()
     fun onStop()
     fun onSeek(positionMs: Long)
+    fun onSelectTrack(type: String, index: Int)
 }
 
 object CastPlaybackState {
     @Volatile var currentUri: String = ""
     @Volatile var currentTitle: String = "OpenList 投屏"
+    @Volatile var currentSubtitleUri: String = ""
+    @Volatile var currentSubtitleMime: String = ""
     @Volatile var transportState: String = "STOPPED"
     @Volatile var positionMs: Long = 0L
     @Volatile var durationMs: Long = 0L
     @Volatile var codecBadge: String = ""
     @Volatile var lastError: String? = null
     @Volatile var pendingSeekMs: Long? = null
+
+    @Volatile var subtitleTracks: List<RemoteTrackInfo> = emptyList()
+    @Volatile var audioTracks: List<RemoteTrackInfo> = emptyList()
 
     @Volatile var serverRunning: Boolean = false
     @Volatile var listenPort: Int = 5249
@@ -32,12 +44,16 @@ object CastPlaybackState {
     }
 
     fun resetPlayback() {
+        currentSubtitleUri = ""
+        currentSubtitleMime = ""
         transportState = "STOPPED"
         positionMs = 0L
         durationMs = 0L
         codecBadge = ""
         lastError = null
         pendingSeekMs = null
+        subtitleTracks = emptyList()
+        audioTracks = emptyList()
     }
 
     fun formatHMS(ms: Long): String {

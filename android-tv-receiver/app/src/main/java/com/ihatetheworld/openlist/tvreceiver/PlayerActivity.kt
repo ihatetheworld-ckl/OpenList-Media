@@ -4,7 +4,9 @@ package com.ihatetheworld.openlist.tvreceiver
 
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -31,6 +33,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 
 class PlayerActivity : AppCompatActivity(), CastPlayerController {
@@ -39,6 +42,8 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
         private const val TAG = "OpenListTVPlayer"
         const val EXTRA_URI = "uri"
         const val EXTRA_TITLE = "title"
+        const val EXTRA_SUBTITLE_URI = "subtitle_uri"
+        const val EXTRA_SUBTITLE_MIME = "subtitle_mime"
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -56,6 +61,7 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
 
     private var currentUri: String = ""
     private var currentTitle: String = ""
+    private var currentSubtitleUri: String = ""
 
     private val hideHudRunnable = Runnable {
         if (player?.isPlaying == true) {
@@ -130,6 +136,20 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
         playerView = PlayerView(this).apply {
             useController = false
             keepScreenOn = true
+            subtitleView?.apply {
+                setStyle(
+                    CaptionStyleCompat(
+                        Color.WHITE,
+                        Color.TRANSPARENT,
+                        Color.TRANSPARENT,
+                        CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                        Color.BLACK,
+                        Typeface.DEFAULT_BOLD
+                    )
+                )
+                setFractionalTextSize(0.056f)
+                setApplyEmbeddedStyles(false)
+            }
         }
         root.addView(
             playerView,
@@ -270,7 +290,11 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
             .setAllowCrossProtocolRedirects(true)
             .setUserAgent("OpenList-TV-Receiver/1.0")
 
-        trackSelector = DefaultTrackSelector(this)
+        trackSelector = DefaultTrackSelector(this).apply {
+            parameters = buildUponParameters()
+                .setPreferredTextLanguages("zh", "zho", "chi", "zh-cn", "zh-hans", "zh-tw", "zh-hant")
+                .build()
+        }
 
         val exo = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(trackSelector)
@@ -346,21 +370,36 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
     private fun handleIntent(intent: Intent?) {
         val uri = intent?.getStringExtra(EXTRA_URI)?.trim().orEmpty()
         val title = intent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty()
+        val subUri = intent?.getStringExtra(EXTRA_SUBTITLE_URI)?.trim().orEmpty()
+        val subMime = intent?.getStringExtra(EXTRA_SUBTITLE_MIME)?.trim().orEmpty()
         if (uri.isEmpty()) return
 
         currentTitle = title.ifEmpty { "OpenList 原画投屏" }
         titleText.text = currentTitle
 
-        if (uri != currentUri) {
+        if (uri != currentUri || subUri != currentSubtitleUri) {
             currentUri = uri
+            currentSubtitleUri = subUri
             CastPlaybackState.lastError = null
             CastPlaybackState.transportState = "TRANSITIONING"
-            badgeText.text = "正在缓冲原画视频流…"
+            badgeText.text = if (subUri.isNotEmpty()) "正在缓冲原画视频流（含同步外挂字幕）…" else "正在缓冲原画视频流…"
             centerSpinner.visibility = View.VISIBLE
             showHud()
 
+            val itemBuilder = MediaItem.Builder().setUri(uri)
+            if (subUri.isNotEmpty()) {
+                val effectiveMime = subMime.ifEmpty { "application/x-subrip" }
+                val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUri))
+                    .setMimeType(effectiveMime)
+                    .setLanguage("zh")
+                    .setLabel("外挂字幕 (已同步)")
+                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                    .build()
+                itemBuilder.setSubtitleConfigurations(listOf(subCfg))
+            }
+
             val exo = player ?: return
-            exo.setMediaItem(MediaItem.fromUri(uri))
+            exo.setMediaItem(itemBuilder.build())
             exo.prepare()
             exo.playWhenReady = true
         } else {
@@ -371,20 +410,59 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
     private fun updateCodecBadge(tracks: Tracks) {
         var videoInfo: String? = null
         var audioInfo: String? = null
+        val subList = ArrayList<RemoteTrackInfo>()
+        val audioList = ArrayList<RemoteTrackInfo>()
+        var subIdx = 0
+        var audioIdx = 0
+
         for (group in tracks.groups) {
-            if (!group.isSelected) continue
+            if (group.length <= 0) continue
             val fmt = group.mediaTrackGroup.getFormat(0)
-            if (group.type == C.TRACK_TYPE_VIDEO && videoInfo == null) {
-                val res = if (fmt.height >= 2000) "4K" else if (fmt.height > 0) "${fmt.height}p" else ""
-                val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase().orEmpty()
-                videoInfo = listOf(res, codec).filter { it.isNotEmpty() }.joinToString(" ")
-            } else if (group.type == C.TRACK_TYPE_AUDIO && audioInfo == null) {
-                val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase().orEmpty()
-                val ch = if (fmt.channelCount > 0) "${fmt.channelCount}ch" else ""
-                audioInfo = listOf(codec, ch).filter { it.isNotEmpty() }.joinToString(" ")
+            when (group.type) {
+                C.TRACK_TYPE_VIDEO -> {
+                    if (group.isSelected && videoInfo == null) {
+                        val res = if (fmt.height >= 2000) "4K" else if (fmt.height > 0) "${fmt.height}p" else ""
+                        val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase().orEmpty()
+                        videoInfo = listOf(res, codec).filter { it.isNotEmpty() }.joinToString(" ")
+                    }
+                }
+                C.TRACK_TYPE_AUDIO -> {
+                    val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase().orEmpty()
+                    val ch = if (fmt.channelCount > 0) "${fmt.channelCount}ch" else ""
+                    val lang = fmt.language?.uppercase().orEmpty()
+                    val labelParts = listOfNotNull(
+                        fmt.label?.takeIf { it.isNotBlank() },
+                        lang.takeIf { it.isNotBlank() },
+                        codec.takeIf { it.isNotBlank() },
+                        ch.takeIf { it.isNotBlank() }
+                    )
+                    val label = if (labelParts.isNotEmpty()) labelParts.joinToString(" · ") else "音轨 #${audioIdx + 1}"
+                    audioList.add(RemoteTrackInfo(audioIdx, label, group.isSelected))
+                    audioIdx++
+                    if (group.isSelected && audioInfo == null) {
+                        audioInfo = listOf(codec, ch).filter { it.isNotEmpty() }.joinToString(" ")
+                    }
+                }
+                C.TRACK_TYPE_TEXT -> {
+                    val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase().orEmpty()
+                    val lang = fmt.language?.uppercase().orEmpty()
+                    val labelParts = listOfNotNull(
+                        fmt.label?.takeIf { it.isNotBlank() },
+                        lang.takeIf { it.isNotBlank() },
+                        codec.takeIf { it.isNotBlank() }
+                    )
+                    val label = if (labelParts.isNotEmpty()) labelParts.joinToString(" · ") else "字幕 #${subIdx + 1}"
+                    subList.add(RemoteTrackInfo(subIdx, label, group.isSelected))
+                    subIdx++
+                }
             }
         }
-        val combined = listOfNotNull(videoInfo, audioInfo).filter { it.isNotEmpty() }.joinToString(" · ")
+
+        CastPlaybackState.subtitleTracks = subList
+        CastPlaybackState.audioTracks = audioList
+
+        val subSummary = if (subList.any { it.selected }) "字幕开启" else null
+        val combined = listOfNotNull(videoInfo, audioInfo, subSummary).filter { it.isNotEmpty() }.joinToString(" · ")
         val text = combined.ifEmpty { "OpenList 4K 硬解直放" }
         CastPlaybackState.codecBadge = text
         badgeText.text = text
@@ -415,6 +493,41 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
         val clamped = positionMs.coerceIn(0L, dur)
         exo.seekTo(clamped)
         CastPlaybackState.positionMs = clamped
+        showHud()
+        scheduleHudAutoHide()
+    }
+
+    override fun onSelectTrack(type: String, index: Int) {
+        val exo = player ?: return
+        val trackType = when (type) {
+            "text" -> C.TRACK_TYPE_TEXT
+            "audio" -> C.TRACK_TYPE_AUDIO
+            else -> return
+        }
+        val groups = exo.currentTracks.groups.filter { it.type == trackType && it.length > 0 }
+        val builder = exo.trackSelectionParameters.buildUpon()
+
+        if (trackType == C.TRACK_TYPE_TEXT && index < 0) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            exo.trackSelectionParameters = builder.build()
+            showToast("字幕：已关闭")
+            updateCodecBadge(exo.currentTracks)
+            return
+        }
+
+        if (index < 0 || index >= groups.size) return
+        val chosenGroup = groups[index]
+        val fmt = chosenGroup.mediaTrackGroup.getFormat(0)
+        val label = listOfNotNull(fmt.label, fmt.language?.uppercase(), fmt.sampleMimeType?.substringAfter('/'))
+            .firstOrNull { !it.isNullOrBlank() } ?: "轨道 #${index + 1}"
+
+        if (trackType == C.TRACK_TYPE_TEXT) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+        }
+        builder.clearOverridesOfType(trackType)
+        builder.addOverride(TrackSelectionOverride(chosenGroup.mediaTrackGroup, 0))
+        exo.trackSelectionParameters = builder.build()
+        showToast((if (trackType == C.TRACK_TYPE_AUDIO) "音轨：" else "字幕：") + label)
         showHud()
         scheduleHudAutoHide()
     }
