@@ -219,7 +219,7 @@ final class OpenListServerManager: ObservableObject {
         json["site_url"] = OpenListConstants.origin.absoluteString
         json["temp_dir"] = dataDirectory.appendingPathComponent("temp").path
         json["bleve_dir"] = dataDirectory.appendingPathComponent("bleve").path
-        json["auto_memory_limit"] = 32
+        json["auto_memory_limit"] = 64
         json["max_concurrency"] = 64
 
         if var db = json["database"] as? [String: Any] {

@@ -113,6 +113,26 @@ enum CastNetworkUtils {
         return max(0, h * 3600 + m * 60 + s)
     }
 
+    static func asciiHTTPReason(for statusCode: Int) -> String {
+        switch statusCode {
+        case 200: return "OK"
+        case 206: return "Partial Content"
+        case 301: return "Moved Permanently"
+        case 302: return "Found"
+        case 307: return "Temporary Redirect"
+        case 308: return "Permanent Redirect"
+        case 400: return "Bad Request"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
+        case 416: return "Range Not Satisfiable"
+        case 500: return "Internal Server Error"
+        case 502: return "Bad Gateway"
+        case 503: return "Service Unavailable"
+        default: return "OK"
+        }
+    }
+
     static func xmlEscape(_ text: String) -> String {
         var out = text
         out = out.replacingOccurrences(of: "&", with: "&amp;")
@@ -124,48 +144,203 @@ enum CastNetworkUtils {
     }
 }
 
-// MARK: - On-Demand Token-Gated LAN HTTP Range Relay
+// MARK: - On-Demand Token-Gated LAN HTTP Range Relay (Direct TCP Loopback Pipe)
+
+final class RelayCounters {
+    private let lock = NSLock()
+    private var activeCount: Int = 0
+    private var bytesWindow: Int64 = 0
+    private var totalBytes: Int64 = 0
+
+    func connectionStarted() {
+        lock.withLock {
+            activeCount += 1
+        }
+    }
+
+    func connectionEnded() {
+        lock.withLock {
+            activeCount = max(0, activeCount - 1)
+        }
+    }
+
+    func addBytes(_ count: Int64) {
+        guard count > 0 else { return }
+        lock.withLock {
+            bytesWindow += count
+            totalBytes += count
+        }
+    }
+
+    func sampleAndResetWindow() -> (active: Int, windowBytes: Int64, totalBytes: Int64) {
+        lock.withLock {
+            let res = (activeCount, bytesWindow, totalBytes)
+            bytesWindow = 0
+            return res
+        }
+    }
+
+    func resetAll() {
+        lock.withLock {
+            activeCount = 0
+            bytesWindow = 0
+            totalBytes = 0
+        }
+    }
+}
+
+@MainActor
+final class RelayTelemetry: ObservableObject {
+    @Published private(set) var activeConnections: Int = 0
+    @Published private(set) var bytesPerSecond: Double = 0
+    @Published private(set) var totalBytesSent: Int64 = 0
+    @Published private(set) var resolvedFileSize: Int64 = 0
+
+    private var sampleTask: Task<Void, Never>?
+
+    var formattedSpeed: String? {
+        guard bytesPerSecond >= 1024 else { return nil }
+        let mb = bytesPerSecond / 1_048_576.0
+        if mb >= 1.0 {
+            return String(format: "%.1f MB/s", mb)
+        }
+        return String(format: "%.0f KB/s", bytesPerSecond / 1024.0)
+    }
+
+    func setResolvedFileSize(_ size: Int64) {
+        resolvedFileSize = size
+    }
+
+    func startSampling(counters: RelayCounters) {
+        sampleTask?.cancel()
+        sampleTask = Task { [weak self] in
+            var lastTick = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { break }
+                let now = Date()
+                let elapsed = max(0.25, now.timeIntervalSince(lastTick))
+                lastTick = now
+                let snap = counters.sampleAndResetWindow()
+                self?.activeConnections = snap.active
+                self?.bytesPerSecond = Double(snap.windowBytes) / elapsed
+                self?.totalBytesSent = snap.totalBytes
+            }
+        }
+    }
+
+    func stopSampling() {
+        sampleTask?.cancel()
+        sampleTask = nil
+        activeConnections = 0
+        bytesPerSecond = 0
+        totalBytesSent = 0
+    }
+}
+
+private struct RelayTarget {
+    let item: PlaybackItem
+    let upstreamPath: String
+    let fileSize: Int64
+    let extensionHint: String
+    let externalRedirectURL: URL?
+}
+
+private final class UpstreamProbeDelegate: NSObject, URLSessionTaskDelegate {
+    let lock = NSLock()
+    var latestLocalURL: URL?
+    var externalRedirectURL: URL?
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url else {
+            completionHandler(nil)
+            return
+        }
+        if OpenListConstants.isLocal(url) {
+            lock.withLock { latestLocalURL = url }
+            var req = request
+            req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            completionHandler(req)
+        } else {
+            lock.withLock { externalRedirectURL = url }
+            completionHandler(nil)
+        }
+    }
+}
 
 final class LANMediaCastRelay {
     private var listener: NWListener?
     private let listenerQueue = DispatchQueue(label: "com.openlist.cast.relay.listener")
     private let stateLock = NSLock()
-    private var activeHandlers: [UUID: RelayConnectionHandler] = [:]
+    private var activeHandlers: [UUID: DirectTCPRelayHandler] = [:]
+    private let counters = RelayCounters()
 
     private(set) var boundPort: UInt16?
     private(set) var hostIP: String?
     private(set) var activeToken: String = ""
-    private var currentItem: PlaybackItem?
+    private var currentTarget: RelayTarget?
 
     var relayBaseURL: String? {
         guard let hostIP, let boundPort, !activeToken.isEmpty else { return nil }
         return "http://\(hostIP):\(boundPort)"
     }
 
-    func start(for item: PlaybackItem) async throws -> URL {
+    func start(for item: PlaybackItem, telemetry: RelayTelemetry? = nil) async throws -> URL {
         guard let wifiIP = CastNetworkUtils.activeWiFiIPv4Address() else {
             throw OpenListError("未检测到有效的 Wi-Fi 局域网 IP，请先将 iPhone 连接到与电视相同的 Wi-Fi。")
         }
 
+        let probe = await Self.probeAndWarmUpstream(url: item.videoURL, fallbackSize: item.fileSize)
+        if let telemetry {
+            await telemetry.setResolvedFileSize(probe.fileSize)
+            await telemetry.startSampling(counters: counters)
+        }
+
+        let rawExt = ((item.videoPath as NSString).pathExtension).lowercased().filter {
+            $0.isASCII && ($0.isLetter || $0.isNumber)
+        }
+        let ext = rawExt.isEmpty ? "mp4" : rawExt
+        let comps = URLComponents(url: probe.finalLocalURL, resolvingAgainstBaseURL: false)
+        let encodedPath = comps?.percentEncodedPath ?? "/"
+        let query = comps?.percentEncodedQuery
+        let upstreamPath = (query != nil && !query!.isEmpty) ? "\(encodedPath)?\(query!)" : encodedPath
+
+        let target = RelayTarget(
+            item: item,
+            upstreamPath: upstreamPath,
+            fileSize: probe.fileSize,
+            extensionHint: ext,
+            externalRedirectURL: probe.externalRedirectURL
+        )
+
         if let listener, let port = boundPort, hostIP == wifiIP, listener.state == .ready {
             let newToken = Self.generateToken()
             stateLock.withLock {
-                currentItem = item
+                currentTarget = target
                 activeToken = newToken
             }
-            return buildRelayURL(ip: wifiIP, port: port, token: newToken, item: item)
+            return buildRelayURL(ip: wifiIP, port: port, token: newToken, ext: ext)
         }
 
         stop()
 
-        let params = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.allowLocalEndpointReuse = true
+
         let newListener = try NWListener(using: params, on: .any)
         let newToken = Self.generateToken()
 
         stateLock.withLock {
             hostIP = wifiIP
-            currentItem = item
+            currentTarget = target
             activeToken = newToken
         }
 
@@ -209,7 +384,11 @@ final class LANMediaCastRelay {
             boundPort = actualPort
         }
 
-        return buildRelayURL(ip: wifiIP, port: actualPort, token: newToken, item: item)
+        if let telemetry {
+            await telemetry.startSampling(counters: counters)
+        }
+
+        return buildRelayURL(ip: wifiIP, port: actualPort, token: newToken, ext: ext)
     }
 
     func stop() {
@@ -220,28 +399,34 @@ final class LANMediaCastRelay {
         let handlers = Array(activeHandlers.values)
         activeHandlers.removeAll()
         boundPort = nil
-        currentItem = nil
+        currentTarget = nil
         activeToken = ""
         stateLock.unlock()
 
         for handler in handlers {
             handler.cancel()
         }
+        counters.resetAll()
     }
 
     private func accept(_ connection: NWConnection) {
         let id = UUID()
-        let handler = RelayConnectionHandler(
+        counters.connectionStarted()
+        let handler = DirectTCPRelayHandler(
             id: id,
-            connection: connection,
+            clientConn: connection,
             snapshotProvider: { [weak self] in
                 guard let self else { return (nil, "") }
                 self.stateLock.lock()
                 defer { self.stateLock.unlock() }
-                return (self.currentItem, self.activeToken)
+                return (self.currentTarget, self.activeToken)
+            },
+            onBytesSent: { [weak self] bytes in
+                self?.counters.addBytes(bytes)
             },
             onFinished: { [weak self] finishedID in
                 guard let self else { return }
+                self.counters.connectionEnded()
                 self.stateLock.lock()
                 self.activeHandlers.removeValue(forKey: finishedID)
                 self.stateLock.unlock()
@@ -253,15 +438,8 @@ final class LANMediaCastRelay {
         handler.start()
     }
 
-    private func buildRelayURL(ip: String, port: UInt16, token: String, item: PlaybackItem) -> URL {
-        let rawName = (item.videoPath as NSString).lastPathComponent
-        let fileName = rawName.isEmpty ? item.title : rawName
-        var comps = URLComponents()
-        comps.scheme = "http"
-        comps.host = ip
-        comps.port = Int(port)
-        comps.path = "/cast/\(token)/\(fileName)"
-        return comps.url ?? URL(string: "http://\(ip):\(port)/cast/\(token)/video.mp4")!
+    private func buildRelayURL(ip: String, port: UInt16, token: String, ext: String) -> URL {
+        URL(string: "http://\(ip):\(port)/cast/\(token)/video.\(ext)")!
     }
 
     private static func generateToken() -> String {
@@ -269,57 +447,82 @@ final class LANMediaCastRelay {
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
-}
 
-private final class RelayConnectionHandler: NSObject, URLSessionDataDelegate {
-    let id: UUID
-    private let connection: NWConnection
-    private let snapshotProvider: () -> (PlaybackItem?, String)
-    private let onFinished: (UUID) -> Void
-
-    private let ioQueue: DispatchQueue
-    private let delegateQueue: OperationQueue
-    private lazy var upstreamSession: URLSession = {
+    private static func probeAndWarmUpstream(
+        url: URL,
+        fallbackSize: Int64
+    ) async -> (finalLocalURL: URL, fileSize: Int64, externalRedirectURL: URL?) {
+        let delegate = UpstreamProbeDelegate()
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.waitsForConnectivity = false
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 7200
-        return URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
-    }()
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        let probeSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { probeSession.invalidateAndCancel() }
 
-    private var upstreamTask: URLSessionDataTask?
-    private var requestBuffer = Data()
-    private var didStartUpstream = false
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+
+        var resolvedSize = fallbackSize
+        if let (_, response) = try? await probeSession.data(for: req),
+           let http = response as? HTTPURLResponse {
+            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = cr.lastIndex(of: "/") {
+                let tail = cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if let total = Int64(tail), total > 0 {
+                    resolvedSize = total
+                }
+            } else if http.statusCode == 200,
+                      let cl = http.value(forHTTPHeaderField: "Content-Length"),
+                      let total = Int64(cl), total > 0 {
+                resolvedSize = total
+            }
+        }
+
+        let (localRedirect, externalRedirect) = delegate.lock.withLock {
+            (delegate.latestLocalURL, delegate.externalRedirectURL)
+        }
+        return (localRedirect ?? url, resolvedSize, externalRedirect)
+    }
+}
+
+private final class DirectTCPRelayHandler {
+    let id: UUID
+    private let clientConn: NWConnection
+    private let snapshotProvider: () -> (RelayTarget?, String)
+    private let onBytesSent: (Int64) -> Void
+    private let onFinished: (UUID) -> Void
+
+    private let ioQueue: DispatchQueue
+    private var upstreamConn: NWConnection?
+    private var clientHeaderBuffer = Data()
+    private var upstreamHeaderBuffer = Data()
+    private var didParseClientRequest = false
     private var isClosed = false
     private var requestMethod = "GET"
-    private var targetItem: PlaybackItem?
-    private var sentResponseHeaders = false
-    private let sendSemaphore = DispatchSemaphore(value: 4)
-    private var activeSendSlots = 0
+    private var targetInfo: RelayTarget?
     private let closeLock = NSLock()
 
     init(
         id: UUID,
-        connection: NWConnection,
-        snapshotProvider: @escaping () -> (PlaybackItem?, String),
+        clientConn: NWConnection,
+        snapshotProvider: @escaping () -> (RelayTarget?, String),
+        onBytesSent: @escaping (Int64) -> Void,
         onFinished: @escaping (UUID) -> Void
     ) {
         self.id = id
-        self.connection = connection
+        self.clientConn = clientConn
         self.snapshotProvider = snapshotProvider
+        self.onBytesSent = onBytesSent
         self.onFinished = onFinished
-        self.ioQueue = DispatchQueue(label: "com.openlist.cast.conn.\(id.uuidString.prefix(8))")
-        let opQueue = OperationQueue()
-        opQueue.maxConcurrentOperationCount = 1
-        opQueue.qualityOfService = .userInitiated
-        self.delegateQueue = opQueue
-        super.init()
+        self.ioQueue = DispatchQueue(label: "com.openlist.cast.pipe.\(id.uuidString.prefix(8))")
     }
 
     func start() {
-        connection.stateUpdateHandler = { [weak self] state in
+        clientConn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled:
                 self?.cancel()
@@ -327,26 +530,21 @@ private final class RelayConnectionHandler: NSObject, URLSessionDataDelegate {
                 break
             }
         }
-        connection.start(queue: ioQueue)
-        receiveNextHeaderChunk()
+        clientConn.start(queue: ioQueue)
+        receiveClientRequestChunk()
     }
 
     func cancel() {
         closeLock.lock()
         let alreadyClosed = isClosed
         isClosed = true
-        let task = upstreamTask
-        upstreamTask = nil
-        let slotsToRelease = max(0, 4 - activeSendSlots)
+        let up = upstreamConn
+        upstreamConn = nil
         closeLock.unlock()
 
         if alreadyClosed { return }
-        task?.cancel()
-        for _ in 0..<(slotsToRelease + 8) {
-            sendSemaphore.signal()
-        }
-        connection.cancel()
-        upstreamSession.invalidateAndCancel()
+        up?.cancel()
+        clientConn.cancel()
         onFinished(id)
     }
 
@@ -356,209 +554,314 @@ private final class RelayConnectionHandler: NSObject, URLSessionDataDelegate {
         return isClosed
     }
 
-    private func receiveNextHeaderChunk() {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
+    private func receiveClientRequestChunk() {
+        clientConn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self, !self.checkClosed() else { return }
             if let data, !data.isEmpty {
-                self.requestBuffer.append(data)
+                self.clientHeaderBuffer.append(data)
             }
-            if let range = self.requestBuffer.range(of: Data("\r\n\r\n".utf8)) {
-                let headerData = self.requestBuffer.subdata(in: 0..<range.lowerBound)
-                self.requestBuffer.removeAll(keepingCapacity: false)
-                self.handleHTTPRequest(headerData)
+            if let range = self.clientHeaderBuffer.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = self.clientHeaderBuffer.subdata(in: 0..<range.lowerBound)
+                self.clientHeaderBuffer.removeAll(keepingCapacity: false)
+                self.handleClientHTTPRequest(headerData)
                 return
             }
-            if self.requestBuffer.count > 65_536 {
-                self.sendSimpleError(status: 400, reason: "Bad Request")
+            if self.clientHeaderBuffer.count > 65_536 {
+                self.sendSimpleError(status: 400)
                 return
             }
             if isComplete || error != nil {
                 self.cancel()
                 return
             }
-            self.receiveNextHeaderChunk()
+            self.receiveClientRequestChunk()
         }
     }
 
-    private func handleHTTPRequest(_ headerData: Data) {
-        guard !didStartUpstream else { return }
-        didStartUpstream = true
+    private func watchClientDisconnect() {
+        clientConn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] _, _, isComplete, error in
+            guard let self, !self.checkClosed() else { return }
+            if isComplete || error != nil {
+                self.cancel()
+                return
+            }
+            self.watchClientDisconnect()
+        }
+    }
+
+    private func handleClientHTTPRequest(_ headerData: Data) {
+        guard !didParseClientRequest else { return }
+        didParseClientRequest = true
 
         guard let headerString = String(data: headerData, encoding: .utf8) else {
-            sendSimpleError(status: 400, reason: "Bad Request")
+            sendSimpleError(status: 400)
             return
         }
         let lines = headerString.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
-            sendSimpleError(status: 400, reason: "Bad Request")
+            sendSimpleError(status: 400)
             return
         }
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else {
-            sendSimpleError(status: 400, reason: "Bad Request")
+            sendSimpleError(status: 400)
             return
         }
+
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
         requestMethod = method
 
         guard method == "GET" || method == "HEAD" else {
-            sendSimpleError(status: 405, reason: "Method Not Allowed")
+            sendSimpleError(status: 405)
             return
         }
 
-        let (item, token) = snapshotProvider()
-        guard let item, !token.isEmpty else {
-            sendSimpleError(status: 503, reason: "Service Unavailable")
+        let (target, token) = snapshotProvider()
+        guard let target, !token.isEmpty else {
+            sendSimpleError(status: 503)
             return
         }
 
         let reqPath = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
         guard reqPath.hasPrefix("/cast/\(token)/") else {
-            sendSimpleError(status: 403, reason: "Forbidden")
+            sendSimpleError(status: 403)
             return
         }
 
-        var headers: [String: String] = [:]
+        if let redirectURL = target.externalRedirectURL {
+            let header =
+                "HTTP/1.1 302 Found\r\n" +
+                "Location: \(redirectURL.absoluteString)\r\n" +
+                "Content-Length: 0\r\n" +
+                "Connection: close\r\n\r\n"
+            clientConn.send(content: Data(header.utf8), isComplete: true, completion: .contentProcessed { [weak self] _ in
+                self?.cancel()
+            })
+            return
+        }
+
+        var clientHeaders: [String: String] = [:]
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            clientHeaders[key] = val
+        }
+
+        targetInfo = target
+        watchClientDisconnect()
+
+        var upstreamRequestLines = [
+            "\(method) \(target.upstreamPath) HTTP/1.1",
+            "Host: 127.0.0.1:5244",
+            "User-Agent: OpenList-CastRelay/1.0",
+            "Accept: */*",
+        ]
+        if let rangeHeader = clientHeaders["range"], !rangeHeader.isEmpty {
+            upstreamRequestLines.append("Range: \(rangeHeader)")
+        }
+        upstreamRequestLines.append("Connection: close")
+        upstreamRequestLines.append("")
+        upstreamRequestLines.append("")
+        let upstreamRequestData = Data(upstreamRequestLines.joined(separator: "\r\n").utf8)
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        let upstream = NWConnection(
+            host: NWEndpoint.Host("127.0.0.1"),
+            port: NWEndpoint.Port(rawValue: 5244)!,
+            using: params
+        )
+
+        closeLock.lock()
+        if isClosed {
+            closeLock.unlock()
+            upstream.cancel()
+            return
+        }
+        upstreamConn = upstream
+        closeLock.unlock()
+
+        upstream.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.checkClosed() else { return }
+            switch state {
+            case .ready:
+                upstream.send(content: upstreamRequestData, isComplete: false, completion: .contentProcessed { [weak self] err in
+                    guard let self, !self.checkClosed() else { return }
+                    if err != nil {
+                        self.sendSimpleError(status: 502)
+                        return
+                    }
+                    self.receiveUpstreamHeaders(from: upstream)
+                })
+            case .failed:
+                self.sendSimpleError(status: 502)
+            case .cancelled:
+                self.cancel()
+            default:
+                break
+            }
+        }
+        upstream.start(queue: ioQueue)
+    }
+
+    private func receiveUpstreamHeaders(from upstream: NWConnection) {
+        upstream.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+            guard let self, !self.checkClosed() else { return }
+            if let data, !data.isEmpty {
+                self.upstreamHeaderBuffer.append(data)
+            }
+
+            if let range = self.upstreamHeaderBuffer.range(of: Data("\r\n\r\n".utf8)) {
+                let rawHeaderData = self.upstreamHeaderBuffer.subdata(in: 0..<range.lowerBound)
+                let initialBody = self.upstreamHeaderBuffer.subdata(in: range.upperBound..<self.upstreamHeaderBuffer.count)
+                self.upstreamHeaderBuffer.removeAll(keepingCapacity: false)
+                self.forwardUpstreamResponse(
+                    rawHeaderData: rawHeaderData,
+                    initialBody: initialBody,
+                    upstreamEnded: isComplete,
+                    upstream: upstream
+                )
+                return
+            }
+
+            if self.upstreamHeaderBuffer.count > 65_536 {
+                self.sendSimpleError(status: 502)
+                return
+            }
+            if isComplete || error != nil {
+                self.sendSimpleError(status: 502)
+                return
+            }
+            self.receiveUpstreamHeaders(from: upstream)
+        }
+    }
+
+    private func forwardUpstreamResponse(
+        rawHeaderData: Data,
+        initialBody: Data,
+        upstreamEnded: Bool,
+        upstream: NWConnection
+    ) {
+        guard let headerString = String(data: rawHeaderData, encoding: .utf8) else {
+            sendSimpleError(status: 502)
+            return
+        }
+        let rawLines = headerString.components(separatedBy: "\r\n")
+        guard let statusLine = rawLines.first else {
+            sendSimpleError(status: 502)
+            return
+        }
+        let statusParts = statusLine.split(separator: " ", maxSplits: 2)
+        let statusCode = statusParts.count >= 2 ? (Int(statusParts[1]) ?? 200) : 200
+
+        var headers: [String: String] = [:]
+        for line in rawLines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
             headers[key] = val
         }
 
-        targetItem = item
-        var upstreamRequest = URLRequest(url: item.videoURL)
-        upstreamRequest.httpMethod = method
-        upstreamRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        if let rangeHeader = headers["range"] {
-            upstreamRequest.setValue(rangeHeader, forHTTPHeaderField: "Range")
-        }
-
-        let task = upstreamSession.dataTask(with: upstreamRequest)
-        closeLock.lock()
-        upstreamTask = task
-        closeLock.unlock()
-        task.resume()
-    }
-
-    private func sendSimpleError(status: Int, reason: String) {
-        let body = "\(status) \(reason)\r\n"
-        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-        connection.send(content: Data(header.utf8), isComplete: true, completion: .contentProcessed { [weak self] _ in
-            self?.cancel()
-        })
-    }
-
-    // MARK: URLSessionDataDelegate
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        var redirected = request
-        if redirected.httpMethod == nil || redirected.httpMethod == "GET" && requestMethod == "HEAD" {
-            redirected.httpMethod = requestMethod
-        }
-        completionHandler(redirected)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard !checkClosed() else {
-            completionHandler(.cancel)
-            return
-        }
-        guard let http = response as? HTTPURLResponse else {
-            completionHandler(.cancel)
-            sendSimpleError(status: 502, reason: "Bad Gateway")
-            return
-        }
-
-        let status = http.statusCode
-        let statusText = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
-        var headerLines = ["HTTP/1.1 \(status) \(statusText)"]
-
-        let fallbackMime = CastNetworkUtils.mimeType(for: targetItem?.title ?? targetItem?.videoPath ?? "video.mp4")
-        let upstreamType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let ext = targetInfo?.extensionHint ?? "mp4"
+        let fallbackMime = CastNetworkUtils.mimeType(for: "video.\(ext)")
+        let upstreamType = headers["content-type"] ?? ""
         let resolvedType: String
         if upstreamType.isEmpty || upstreamType.lowercased().contains("octet-stream") {
             resolvedType = fallbackMime
         } else {
             resolvedType = upstreamType
         }
-        headerLines.append("Content-Type: \(resolvedType)")
-        headerLines.append("Accept-Ranges: bytes")
-        headerLines.append("transferMode.dlna.org: Streaming")
-        headerLines.append("contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000")
 
-        if let contentRange = http.value(forHTTPHeaderField: "Content-Range") {
-            headerLines.append("Content-Range: \(contentRange)")
+        var outLines = [
+            "HTTP/1.1 \(statusCode) \(CastNetworkUtils.asciiHTTPReason(for: statusCode))",
+            "Content-Type: \(resolvedType)",
+            "Accept-Ranges: bytes",
+            "transferMode.dlna.org: Streaming",
+            "contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+        ]
+
+        if let location = headers["location"] {
+            outLines.append("Location: \(location)")
         }
-        if let contentLengthStr = http.value(forHTTPHeaderField: "Content-Length") {
-            headerLines.append("Content-Length: \(contentLengthStr)")
-        } else if response.expectedContentLength > 0 {
-            headerLines.append("Content-Length: \(response.expectedContentLength)")
-        } else if status == 200, let fileSize = targetItem?.fileSize, fileSize > 0 {
-            headerLines.append("Content-Length: \(fileSize)")
+        if let contentRange = headers["content-range"] {
+            outLines.append("Content-Range: \(contentRange)")
         }
-        headerLines.append("Connection: close")
-        headerLines.append("")
-        headerLines.append("")
+        if let transferEncoding = headers["transfer-encoding"] {
+            outLines.append("Transfer-Encoding: \(transferEncoding)")
+        } else if let contentLength = headers["content-length"] {
+            outLines.append("Content-Length: \(contentLength)")
+        } else if statusCode == 200, let fileSize = targetInfo?.fileSize, fileSize > 0 {
+            outLines.append("Content-Length: \(fileSize)")
+        }
 
-        let headerBytes = Data(headerLines.joined(separator: "\r\n").utf8)
-        sentResponseHeaders = true
+        outLines.append("Connection: close")
+        outLines.append("")
+        outLines.append("")
 
-        sendSemaphore.wait()
-        guard !checkClosed() else {
-            sendSemaphore.signal()
-            completionHandler(.cancel)
+        let outHeaderData = Data(outLines.joined(separator: "\r\n").utf8)
+
+        if requestMethod == "HEAD" {
+            clientConn.send(content: outHeaderData, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                self?.cancel()
+            })
             return
         }
-        connection.send(content: headerBytes, isComplete: false, completion: .contentProcessed { [weak self] error in
-            self?.sendSemaphore.signal()
-            if error != nil {
-                self?.cancel()
-            }
-        })
 
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !checkClosed(), !data.isEmpty else { return }
-        sendSemaphore.wait()
-        guard !checkClosed() else {
-            sendSemaphore.signal()
-            return
+        var firstPacket = outHeaderData
+        if !initialBody.isEmpty {
+            firstPacket.append(initialBody)
+            onBytesSent(Int64(initialBody.count))
         }
-        connection.send(content: data, isComplete: false, completion: .contentProcessed { [weak self] error in
-            self?.sendSemaphore.signal()
-            if error != nil {
-                self?.cancel()
-            }
-        })
-    }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard !checkClosed() else { return }
-        if !sentResponseHeaders, let error {
-            let nsErr = error as NSError
-            if nsErr.code != NSURLErrorCancelled {
-                sendSimpleError(status: 502, reason: "Upstream Error")
+        let finishImmediately = upstreamEnded
+        clientConn.send(content: firstPacket, isComplete: finishImmediately, completion: .contentProcessed { [weak self] error in
+            guard let self, !self.checkClosed() else { return }
+            if error != nil || finishImmediately {
+                self.cancel()
             } else {
-                cancel()
+                self.pumpUpstreamBody(from: upstream)
             }
-            return
+        })
+    }
+
+    private func pumpUpstreamBody(from upstream: NWConnection) {
+        upstream.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
+            guard let self, !self.checkClosed() else { return }
+            if let data, !data.isEmpty {
+                self.onBytesSent(Int64(data.count))
+                self.clientConn.send(content: data, isComplete: isComplete, completion: .contentProcessed { [weak self] sendErr in
+                    guard let self, !self.checkClosed() else { return }
+                    if sendErr != nil || isComplete {
+                        self.cancel()
+                    } else {
+                        self.pumpUpstreamBody(from: upstream)
+                    }
+                })
+                return
+            }
+
+            if isComplete || error != nil {
+                self.clientConn.send(content: nil, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                    self?.cancel()
+                })
+            } else {
+                self.pumpUpstreamBody(from: upstream)
+            }
         }
-        connection.send(content: nil, isComplete: true, completion: .contentProcessed { [weak self] _ in
+    }
+
+    private func sendSimpleError(status: Int) {
+        let reason = CastNetworkUtils.asciiHTTPReason(for: status)
+        let body = "\(status) \(reason)\r\n"
+        let header =
+            "HTTP/1.1 \(status) \(reason)\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Length: \(body.utf8.count)\r\n" +
+            "Connection: close\r\n\r\n\(body)"
+        clientConn.send(content: Data(header.utf8), isComplete: true, completion: .contentProcessed { [weak self] _ in
             self?.cancel()
         })
     }
@@ -1061,7 +1364,8 @@ final class DLNACastController: ObservableObject {
         item: PlaybackItem,
         relayURL: URL,
         to device: DLNADevice,
-        startAt: Double
+        startAt: Double,
+        fileSize: Int64 = 0
     ) async throws {
         pollTask?.cancel()
         isConnecting = true
@@ -1078,8 +1382,10 @@ final class DLNACastController: ObservableObject {
         let mime = CastNetworkUtils.mimeType(for: item.title)
         let escapedURI = CastNetworkUtils.xmlEscape(relayURL.absoluteString)
         let escapedTitle = CastNetworkUtils.xmlEscape(item.title)
+        let effectiveSize = fileSize > 0 ? fileSize : item.fileSize
+        let sizeAttr = effectiveSize > 0 ? " size=\"\(effectiveSize)\"" : ""
         let didl = """
-        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/"><item id="0" parentID="-1" restricted="1"><dc:title>\(escapedTitle)</dc:title><upnp:class>object.item.videoItem.movie</upnp:class><res protocolInfo="http-get:*:\(mime):DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000">\(escapedURI)</res></item></DIDL-Lite>
+        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/"><item id="0" parentID="-1" restricted="1"><dc:title>\(escapedTitle)</dc:title><upnp:class>object.item.videoItem.movie</upnp:class><res\(sizeAttr) protocolInfo="http-get:*:\(mime):DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000">\(escapedURI)</res></item></DIDL-Lite>
         """
         let escapedMeta = CastNetworkUtils.xmlEscape(didl)
 
@@ -1100,12 +1406,29 @@ final class DLNACastController: ObservableObject {
         )
 
         activeDevice = device
-        transportState = "PLAYING"
+        transportState = "TRANSITIONING"
         isPaused = false
 
         if startAt >= 5 {
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            // Wait until the TV exits TRANSITIONING and actually enters PLAYING before seeking
+            for _ in 0..<13 {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                if let infoXML = try? await sendAVTransportSOAP(
+                    to: device.avTransportControlURL,
+                    action: "GetTransportInfo",
+                    bodyInner: "<InstanceID>0</InstanceID>"
+                ),
+                   let state = Self.extractXMLTag("CurrentTransportState", from: infoXML)?.uppercased() {
+                    transportState = state
+                    if state == "PLAYING" {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        break
+                    }
+                }
+            }
             await seek(to: startAt)
+        } else {
+            transportState = "PLAYING"
         }
 
         if let rcURL = device.renderingControlURL,
@@ -1544,6 +1867,7 @@ struct CastControlSheet: View {
     @StateObject private var discovery = DLNADiscoveryEngine()
     @StateObject private var dlna = DLNACastController()
     @StateObject private var airplay = AirPlayCastController()
+    @StateObject private var telemetry = RelayTelemetry()
 
     @State private var relay = LANMediaCastRelay()
     @State private var relayURL: URL?
@@ -1581,6 +1905,7 @@ struct CastControlSheet: View {
                     relayURL: relayURL,
                     dlna: dlna,
                     airplay: airplay,
+                    telemetry: telemetry,
                     showDeviceSwitcher: $showDeviceSwitcher,
                     onRetry: {
                         Task { await retryCasting() }
@@ -1647,6 +1972,7 @@ struct CastControlSheet: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             discovery.stopScan()
+            telemetry.stopSampling()
             if dlna.activeDevice != nil || airplay.isActive {
                 airplay.stop()
                 Task { await dlna.stop() }
@@ -1891,7 +2217,7 @@ struct CastControlSheet: View {
 
     private func prepareRelay() async {
         do {
-            relayURL = try await relay.start(for: item)
+            relayURL = try await relay.start(for: item, telemetry: telemetry)
             relayError = nil
         } catch {
             relayError = error.localizedDescription
@@ -1907,9 +2233,16 @@ struct CastControlSheet: View {
             airplay.stop()
         }
         let startAt = activeCastTime ?? initialTime
+        let effectiveSize = telemetry.resolvedFileSize > 0 ? telemetry.resolvedFileSize : item.fileSize
         lastCastDeviceForRetry = device
         do {
-            try await dlna.startCasting(item: item, relayURL: url, to: device, startAt: startAt)
+            try await dlna.startCasting(
+                item: item,
+                relayURL: url,
+                to: device,
+                startAt: startAt,
+                fileSize: effectiveSize
+            )
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             dlna.errorMessage = "投屏失败：\(error.localizedDescription)"
@@ -1953,19 +2286,26 @@ struct CastControlSheet: View {
     }
 
     private func stopAllCasting() async {
+        telemetry.stopSampling()
         airplay.stop()
         await dlna.stop()
         relay.stop()
     }
 }
 
-// MARK: - Dedicated Cinema Cast Remote Control View
+// MARK: - Apple TV-Inspired Dedicated Cast Remote Control Page
+
+private enum RemotePadDragAxis {
+    case horizontalSeek
+    case verticalVolume
+}
 
 struct CastRemoteControlView: View {
     let item: PlaybackItem
     let relayURL: URL?
     @ObservedObject var dlna: DLNACastController
     @ObservedObject var airplay: AirPlayCastController
+    @ObservedObject var telemetry: RelayTelemetry
     @Binding var showDeviceSwitcher: Bool
     let onRetry: () -> Void
     let onSwitchToLocal: () -> Void
@@ -1976,17 +2316,21 @@ struct CastRemoteControlView: View {
     @State private var pulseActive = false
     @State private var isBusyEnding = false
 
-    private let quickSeekOffsets: [(label: String, seconds: Double)] = [
-        ("-30s", -30),
-        ("-15s", -15),
-        ("+15s", 15),
-        ("+30s", 30),
-        ("+90s 跳片头", 90),
-    ]
+    // Touchpad interaction state
+    @State private var padDragAxis: RemotePadDragAxis?
+    @State private var padStartTime: Double = 0
+    @State private var padStartVolume: Double = 50
+    @State private var padHUDText: String?
+    @State private var padHUDIcon: String?
+    @State private var padClearTask: Task<Void, Never>?
 
     private let airplayRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     private var isDLNA: Bool { dlna.activeDevice != nil }
+
+    private var supportsDLNAVolume: Bool {
+        dlna.activeDevice?.renderingControlURL != nil
+    }
 
     private var currentTime: Double {
         isDLNA ? dlna.currentTime : airplay.currentTime
@@ -2002,10 +2346,6 @@ struct CastRemoteControlView: View {
 
     private var activeError: String? {
         isDLNA ? dlna.errorMessage : airplay.errorMessage
-    }
-
-    private var fileExt: String {
-        ((item.videoPath as NSString).pathExtension).lowercased()
     }
 
     private var resolvedMetadata: MediaMetadata? {
@@ -2027,67 +2367,65 @@ struct CastRemoteControlView: View {
         return item.title
     }
 
-    private var fileSubtitle: String? {
-        guard let meta = resolvedMetadata, let title = meta.title, !title.isEmpty, title != item.title else {
-            return nil
-        }
-        return item.title
-    }
-
-    private var protocolBadgeText: String {
-        isDLNA ? "DLNA" : "AirPlay"
-    }
-
     private var deviceDisplayName: String {
         if let dev = dlna.activeDevice {
             return dev.friendlyName
         }
-        return airplay.isExternalPlaybackActive ? "AirPlay 电视" : "等待选择 AirPlay 电视"
-    }
-
-    private var statusSummaryText: String {
-        if let dev = dlna.activeDevice {
-            return "\(dlna.statusDisplayText) · \(dev.host)"
-        }
-        if airplay.isExternalPlaybackActive {
-            return isPaused ? "已暂停" : "AirPlay 隔空播放中"
-        }
-        return "点击卡片右侧 AirPlay 图标选择接收设备"
+        return airplay.isExternalPlaybackActive ? "AirPlay 电视" : "AirPlay 设备"
     }
 
     private var statusDotColor: Color {
         if isDLNA {
-            if dlna.isConnecting { return .yellow }
+            if dlna.isConnecting || dlna.transportState.uppercased() == "TRANSITIONING" {
+                return .yellow
+            }
             return isPaused ? .orange : .green
         }
         return airplay.isExternalPlaybackActive ? (isPaused ? .orange : .green) : .yellow
     }
 
+    private var statusPillText: String {
+        let stateLabel: String
+        if isDLNA {
+            stateLabel = dlna.statusDisplayText
+        } else if airplay.isExternalPlaybackActive {
+            stateLabel = isPaused ? "已暂停" : "隔空播放中"
+        } else {
+            stateLabel = "等待连接电视"
+        }
+
+        if let speed = telemetry.formattedSpeed {
+            return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel) · \(speed)"
+        }
+        if telemetry.activeConnections > 0 && !isPaused {
+            return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel) · 缓冲传输中…"
+        }
+        return "\(isDLNA ? "DLNA" : "AirPlay") · \(stateLabel)"
+    }
+
     var body: some View {
         ZStack {
-            atmosphericBackground
+            hardwareBackground
 
             ScrollView(showsIndicators: false) {
-                VStack(spacing: 20) {
+                VStack(spacing: 16) {
                     topBar
-                    nowPlayingCard
+                    nowPlayingStrip
+                    slimTimeline
 
-                    if let error = activeError {
-                        errorBanner(error)
+                    if let err = activeError {
+                        errorBanner(err)
                     }
 
-                    timelineSection
-                    transportSection
-
-                    if let dev = dlna.activeDevice, dev.renderingControlURL != nil {
-                        dlnaVolumeCard
-                    }
-
-                    bottomDock
+                    touchpadCard
+                    buttonCluster
+                    footerBar
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 24)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                .padding(.bottom, 20)
+                .frame(maxWidth: 460)
+                .frame(maxWidth: .infinity)
             }
         }
         .onAppear {
@@ -2095,73 +2433,131 @@ struct CastRemoteControlView: View {
                 pulseActive = true
             }
         }
+        .onDisappear {
+            padClearTask?.cancel()
+        }
     }
 
     // MARK: - Background
 
-    private var atmosphericBackground: some View {
+    private var hardwareBackground: some View {
         GeometryReader { geo in
-            ZStack {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.06, green: 0.09, blue: 0.16),
-                        Color(red: 0.04, green: 0.05, blue: 0.09),
-                        Color.black,
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
+            ZStack(alignment: .top) {
+                Color(red: 0.055, green: 0.058, blue: 0.072)
 
                 if let imagePath = resolvedMetadata?.backdrop_path ?? resolvedMetadata?.poster_path {
                     CachedRemoteImage(relativePath: imagePath, contentMode: .fill) {
                         Color.clear
                     }
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .blur(radius: 42)
-                    .opacity(0.32)
+                    .frame(width: geo.size.width, height: min(geo.size.height * 0.42, 320))
+                    .blur(radius: 44)
+                    .opacity(0.24)
                     .clipped()
+                    .mask(
+                        LinearGradient(
+                            colors: [.white, .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
                 }
-
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.45),
-                        Color.black.opacity(0.72),
-                        Color.black.opacity(0.92),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
             }
         }
         .ignoresSafeArea()
     }
 
-    // MARK: - Top Bar
+    // MARK: - Apple TV Style Top Bar
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 8, height: 8)
-                    .scaleEffect(pulseActive && !isPaused ? 1.25 : 0.9)
-                    .opacity(pulseActive && !isPaused ? 1.0 : 0.75)
+            Button {
+                triggerLightHaptic()
+                showDeviceSwitcher = true
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 8, height: 8)
+                        .scaleEffect(pulseActive && !isPaused ? 1.2 : 0.9)
+                    Text(deviceDisplayName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color(white: 0.16), in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+            }
 
-                Text(protocolBadgeText)
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.white.opacity(0.16), in: Capsule())
-                    .foregroundStyle(.white)
+            Spacer()
 
-                Text(deviceDisplayName)
+            Button {
+                guard !isBusyEnding else { return }
+                isBusyEnding = true
+                triggerLightHaptic()
+                onSwitchToLocal()
+            } label: {
+                Image(systemName: "iphone.and.arrow.forward")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 38, height: 38)
+                    .background(Color(white: 0.16), in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.08), lineWidth: 1))
+            }
+            .disabled(isBusyEnding)
+
+            Button {
+                guard !isBusyEnding else { return }
+                isBusyEnding = true
+                triggerLightHaptic()
+                onEndCast()
+            } label: {
+                Image(systemName: "power")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.36))
+                    .frame(width: 38, height: 38)
+                    .background(Color(white: 0.16), in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.08), lineWidth: 1))
+            }
+            .disabled(isBusyEnding)
+        }
+    }
+
+    // MARK: - Compact Now Playing Strip
+
+    private var nowPlayingStrip: some View {
+        HStack(spacing: 12) {
+            CachedRemoteImage(relativePath: resolvedMetadata?.poster_path, contentMode: .fill) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(white: 0.14))
+                    Image(systemName: "film.fill")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.4))
+                }
+            }
+            .frame(width: 36, height: 52)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(displayTitle)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+
+                Text(statusPillText)
+                    .font(.caption)
+                    .foregroundStyle(telemetry.formattedSpeed != nil ? .white.opacity(0.72) : statusDotColor)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(0.1), in: Capsule())
 
             Spacer(minLength: 4)
 
@@ -2171,417 +2567,522 @@ struct CastRemoteControlView: View {
                     Task { await dlna.refreshNow() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .background(Color.white.opacity(0.12), in: Circle())
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 32, height: 32)
+                        .background(Color.white.opacity(0.08), in: Circle())
                 }
-            }
-
-            Button {
-                triggerLightHaptic()
-                showDeviceSwitcher = true
-            } label: {
-                Label("切换设备", systemImage: "tv.and.mediabox")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.14), in: Capsule())
-            }
-        }
-    }
-
-    // MARK: - Now Playing Media Card
-
-    private var nowPlayingCard: some View {
-        HStack(alignment: .center, spacing: 14) {
-            CachedRemoteImage(relativePath: resolvedMetadata?.poster_path, contentMode: .fill) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
-                    Image(systemName: "film.fill")
-                        .font(.title2)
-                        .foregroundStyle(.white.opacity(0.45))
-                }
-            }
-            .frame(width: 56, height: 82)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-            )
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(displayTitle)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-
-                if let fileSubtitle {
-                    Text(fileSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.68))
-                        .lineLimit(1)
-                }
-
-                Text(statusSummaryText)
-                    .font(.caption)
-                    .foregroundStyle(statusDotColor)
-                    .lineLimit(1)
-
-                HStack(spacing: 8) {
-                    if !fileExt.isEmpty {
-                        Text(fileExt.uppercased())
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                            .foregroundStyle(.white.opacity(0.9))
-                    }
-                    if item.fileSize > 0 {
-                        Text(ByteCountFormatter.string(fromByteCount: item.fileSize, countStyle: .file))
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                    if let relayURL, let host = relayURL.host, let port = relayURL.port {
-                        Label("\(host):\(port)", systemImage: "wifi")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.white.opacity(0.65))
-                            .lineLimit(1)
-                    }
-                }
-            }
-
-            if !isDLNA {
-                Spacer(minLength: 4)
+            } else {
                 AirPlayRoutePickerView(tintColor: .white, activeTintColor: .systemGreen)
-                    .frame(width: 38, height: 38)
-                    .background(Color.white.opacity(0.12), in: Circle())
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.1), in: Circle())
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(white: 0.11).opacity(0.9), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.07), lineWidth: 1)
         )
     }
 
-    // MARK: - Error Banner
+    // MARK: - Slim Timeline
 
-    private func errorBanner(_ message: String) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.yellow)
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.9))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button("重新推送") {
-                triggerLightHaptic()
-                onRetry()
-            }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        .padding(12)
-        .background(Color.red.opacity(0.22), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.red.opacity(0.45), lineWidth: 1)
-        )
-    }
-
-    // MARK: - Timeline & Quick Seek
-
-    private var timelineSection: some View {
+    private var slimTimeline: some View {
         let shownTime = isScrubbing ? scrubTime : currentTime
         let total = max(duration, 1)
         let remaining = max(0, duration - shownTime)
 
-        return VStack(spacing: 12) {
-            VStack(spacing: 6) {
-                Slider(
-                    value: Binding(
-                        get: { min(shownTime, total) },
-                        set: { scrubTime = $0 }
-                    ),
-                    in: 0...total,
-                    onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing {
-                            triggerLightHaptic()
-                            seekAbsolute(scrubTime)
-                        }
-                    }
-                )
-                .tint(.white)
-
-                HStack {
-                    Text(CastNetworkUtils.formatTime(shownTime))
-                    Spacer()
-                    if duration > 0 {
-                        Text("-\(CastNetworkUtils.formatTime(remaining))")
-                            .foregroundStyle(.white.opacity(0.55))
-                        Spacer()
-                    }
-                    Text(CastNetworkUtils.formatTime(duration))
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.78))
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(quickSeekOffsets, id: \.label) { preset in
-                        Button {
-                            triggerLightHaptic()
-                            seekBy(preset.seconds)
-                        } label: {
-                            Text(preset.label)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Color.white.opacity(0.11), in: Capsule())
-                        }
-                    }
-                }
-            }
-        }
-        .padding(16)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    // MARK: - Center Tactile Remote Controls
-
-    private var transportSection: some View {
-        HStack(spacing: 16) {
-            // Restart from beginning
-            Button {
-                triggerLightHaptic()
-                seekAbsolute(0)
-            } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "backward.end.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .frame(width: 44, height: 44)
-                        .background(Color.white.opacity(0.1), in: Circle())
-                    Text("重播")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.65))
-                }
-            }
-
-            // Rewind 15s
-            Button {
-                triggerLightHaptic()
-                seekBy(-15)
-            } label: {
-                Image(systemName: "gobackward.15")
-                    .font(.system(size: 23, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 54, height: 54)
-                    .background(Color.white.opacity(0.14), in: Circle())
-            }
-
-            // Hero Play / Pause
-            Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                togglePlayPause()
-            } label: {
-                Image(systemName: isPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 30, weight: .bold))
-                    .foregroundStyle(.black)
-                    .frame(width: 74, height: 74)
-                    .background(Color.white, in: Circle())
-                    .shadow(color: .white.opacity(0.22), radius: 14, y: 4)
-            }
-
-            // Forward 15s
-            Button {
-                triggerLightHaptic()
-                seekBy(15)
-            } label: {
-                Image(systemName: "goforward.15")
-                    .font(.system(size: 23, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 54, height: 54)
-                    .background(Color.white.opacity(0.14), in: Circle())
-            }
-
-            // Secondary right action: DLNA mute / AirPlay rate / Switch device
-            if let dev = dlna.activeDevice, dev.renderingControlURL != nil {
-                Button {
-                    triggerLightHaptic()
-                    Task { await dlna.toggleMute() }
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: dlna.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(dlna.isMuted ? .orange : .white.opacity(0.88))
-                            .frame(width: 44, height: 44)
-                            .background(Color.white.opacity(0.1), in: Circle())
-                        Text(dlna.isMuted ? "已静音" : "静音")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                }
-            } else if !isDLNA {
-                Menu {
-                    ForEach(airplayRates, id: \.self) { rate in
-                        Button {
-                            triggerLightHaptic()
-                            airplay.setRate(rate)
-                        } label: {
-                            HStack {
-                                Text(String(format: "%.2g×", rate))
-                                if abs(airplay.playbackRate - rate) < 0.01 {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    VStack(spacing: 4) {
-                        Text(String(format: "%.2g×", airplay.playbackRate))
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .frame(width: 44, height: 44)
-                            .background(Color.white.opacity(0.1), in: Circle())
-                        Text("倍速")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                }
-            } else {
-                Button {
-                    triggerLightHaptic()
-                    showDeviceSwitcher = true
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: "tv.and.mediabox")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.88))
-                            .frame(width: 44, height: 44)
-                            .background(Color.white.opacity(0.1), in: Circle())
-                        Text("换设备")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    // MARK: - DLNA TV Volume Card
-
-    private var dlnaVolumeCard: some View {
-        HStack(spacing: 12) {
-            Button {
-                triggerLightHaptic()
-                Task { await dlna.toggleMute() }
-            } label: {
-                Image(systemName: dlna.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.body)
-                    .foregroundStyle(dlna.isMuted ? .orange : .white.opacity(0.85))
-                    .frame(width: 28)
-            }
-
-            Button {
-                triggerLightHaptic()
-                Task { await dlna.stepVolume(by: -5) }
-            } label: {
-                Image(systemName: "minus.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-
+        return VStack(spacing: 4) {
             Slider(
                 value: Binding(
-                    get: { Double(dlna.volume) },
-                    set: { dlna.volume = Int($0.rounded()) }
+                    get: { min(shownTime, total) },
+                    set: { scrubTime = $0 }
                 ),
-                in: 0...100,
-                step: 2,
+                in: 0...total,
                 onEditingChanged: { editing in
+                    isScrubbing = editing
                     if !editing {
-                        Task { await dlna.setVolume(dlna.volume) }
+                        triggerLightHaptic()
+                        seekAbsolute(scrubTime)
                     }
                 }
             )
             .tint(.white)
 
+            HStack {
+                Text(CastNetworkUtils.formatTime(shownTime))
+                Spacer()
+                if duration > 0 {
+                    Text("-\(CastNetworkUtils.formatTime(remaining))")
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                }
+                Text(CastNetworkUtils.formatTime(duration))
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.7))
+        }
+    }
+
+    // MARK: - Error Banner
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.yellow)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("重推") {
+                triggerLightHaptic()
+                onRetry()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.red.opacity(0.22), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.red.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Apple TV Style Interactive Clickpad / Touchpad
+
+    private var touchpadCard: some View {
+        GeometryReader { geo in
+            ZStack {
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(
+                        RadialGradient(
+                            colors: [Color(white: 0.21), Color(white: 0.135)],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: 210
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.16), Color.white.opacity(0.04)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
+
+                // Subtle directional chevrons matching Apple TV Remote clickpad
+                VStack {
+                    Image(systemName: supportsDLNAVolume ? "speaker.plus" : "chevron.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(supportsDLNAVolume ? 0.28 : 0.14))
+                        .padding(.top, 12)
+                    Spacer()
+                    Image(systemName: supportsDLNAVolume ? "speaker.minus" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(supportsDLNAVolume ? 0.28 : 0.14))
+                        .padding(.bottom, 26)
+                }
+
+                HStack {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.26))
+                        .padding(.leading, 14)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.26))
+                        .padding(.trailing, 14)
+                }
+
+                // Center tactile ring / live HUD
+                if let hudText = padHUDText {
+                    VStack(spacing: 8) {
+                        if let hudIcon = padHUDIcon {
+                            Image(systemName: hudIcon)
+                                .font(.system(size: 28, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        Text(hudText)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                } else {
+                    Circle()
+                        .fill(Color.white.opacity(0.045))
+                        .frame(width: 72, height: 72)
+                        .overlay(Circle().stroke(Color.white.opacity(0.08), lineWidth: 1))
+                        .overlay(
+                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.68))
+                        )
+                }
+
+                VStack {
+                    Spacer()
+                    Text(supportsDLNAVolume ? "轻点播放/暂停 · 左右滑快进退 · 上下滑动调音量" : "轻点播放/暂停 · 左右滑动快进退")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.36))
+                        .padding(.bottom, 10)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .gesture(
+                SpatialTapGesture()
+                    .onEnded { value in
+                        let width = max(geo.size.width, 1)
+                        let ratio = value.location.x / width
+                        if ratio < 0.26 {
+                            triggerLightHaptic()
+                            seekBy(-15)
+                            flashPadHUD(icon: "gobackward.15", text: "-15 秒")
+                        } else if ratio > 0.74 {
+                            triggerLightHaptic()
+                            seekBy(15)
+                            flashPadHUD(icon: "goforward.15", text: "+15 秒")
+                        } else {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            togglePlayPause()
+                            flashPadHUD(
+                                icon: isPaused ? "play.fill" : "pause.fill",
+                                text: isPaused ? "继续播放" : "已暂停"
+                            )
+                        }
+                    }
+            )
+            .gesture(
+                DragGesture(minimumDistance: 16)
+                    .onChanged { value in
+                        handleTouchpadDragChanged(value, size: geo.size)
+                    }
+                    .onEnded { value in
+                        handleTouchpadDragEnded(value, size: geo.size)
+                    }
+            )
+        }
+        .frame(minHeight: 205, maxHeight: 235)
+    }
+
+    // MARK: - Iconic Apple TV 3-Column Button Cluster
+
+    private var buttonCluster: some View {
+        HStack(spacing: 24) {
+            // Left column: -15s & +90s Skip Intro
+            VStack(spacing: 14) {
+                remoteCircleButton(
+                    icon: "gobackward.15",
+                    caption: "-15s"
+                ) {
+                    seekBy(-15)
+                    flashPadHUD(icon: "gobackward.15", text: "-15 秒")
+                }
+
+                remoteCircleButton(
+                    icon: "forward.end.fill",
+                    caption: "跳片头"
+                ) {
+                    seekBy(90)
+                    flashPadHUD(icon: "forward.end.fill", text: "+90 秒")
+                }
+            }
+
+            // Center column: Hero Play/Pause & Mute / Playback Rate
+            VStack(spacing: 14) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    togglePlayPause()
+                } label: {
+                    Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundStyle(.black)
+                        .frame(width: 64, height: 64)
+                        .background(Color.white.opacity(0.94), in: Circle())
+                        .shadow(color: .white.opacity(0.18), radius: 12, y: 4)
+                }
+
+                if supportsDLNAVolume {
+                    remoteCircleButton(
+                        icon: dlna.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                        tint: dlna.isMuted ? .orange : .white,
+                        caption: dlna.isMuted ? "已静音" : "静音"
+                    ) {
+                        Task { await dlna.toggleMute() }
+                    }
+                } else if !isDLNA {
+                    Menu {
+                        ForEach(airplayRates, id: \.self) { rate in
+                            Button {
+                                triggerLightHaptic()
+                                airplay.setRate(rate)
+                            } label: {
+                                HStack {
+                                    Text(String(format: "%.2g×", rate))
+                                    if abs(airplay.playbackRate - rate) < 0.01 {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text(String(format: "%.2g×", airplay.playbackRate))
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                            Text("倍速")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                        .frame(width: 60, height: 60)
+                        .background(Color(white: 0.16), in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.08), lineWidth: 1))
+                    }
+                } else {
+                    remoteCircleButton(
+                        icon: "tv.and.mediabox",
+                        caption: "换设备"
+                    ) {
+                        showDeviceSwitcher = true
+                    }
+                }
+            }
+
+            // Right column: Apple TV style tall Volume Rocker (for DLNA) or +15s & Restart
+            if supportsDLNAVolume {
+                volumeRocker
+            } else {
+                VStack(spacing: 14) {
+                    remoteCircleButton(
+                        icon: "goforward.15",
+                        caption: "+15s"
+                    ) {
+                        seekBy(15)
+                        flashPadHUD(icon: "goforward.15", text: "+15 秒")
+                    }
+
+                    remoteCircleButton(
+                        icon: "arrow.counterclockwise",
+                        caption: "重播"
+                    ) {
+                        seekAbsolute(0)
+                        flashPadHUD(icon: "arrow.counterclockwise", text: "从头播放")
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var volumeRocker: some View {
+        VStack(spacing: 0) {
             Button {
                 triggerLightHaptic()
                 Task { await dlna.stepVolume(by: 5) }
             } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.white.opacity(0.85))
+                Image(systemName: "plus")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 60, height: 52)
+                    .contentShape(Rectangle())
             }
 
+            Rectangle()
+                .fill(Color.white.opacity(0.1))
+                .frame(width: 36, height: 1)
+
             Text("\(dlna.volume)%")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.75))
-                .frame(width: 38, alignment: .trailing)
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.62))
+                .frame(height: 28)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.1))
+                .frame(width: 36, height: 1)
+
+            Button {
+                triggerLightHaptic()
+                Task { await dlna.stepVolume(by: -5) }
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 60, height: 52)
+                    .contentShape(Rectangle())
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(width: 60, height: 134)
+        .background(Color(white: 0.16), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
     }
 
-    // MARK: - Bottom Action Dock
+    private func remoteCircleButton(
+        icon: String,
+        tint: Color = .white,
+        caption: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            triggerLightHaptic()
+            action()
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(tint)
+                if let caption {
+                    Text(caption)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .frame(width: 60, height: 60)
+            .background(Color(white: 0.16), in: Circle())
+            .overlay(Circle().stroke(Color.white.opacity(0.08), lineWidth: 1))
+        }
+    }
 
-    private var bottomDock: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 12) {
+    // MARK: - Footer Bar
+
+    private var footerBar: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                if supportsDLNAVolume {
+                    Button {
+                        triggerLightHaptic()
+                        seekAbsolute(0)
+                        flashPadHUD(icon: "arrow.counterclockwise", text: "从头播放")
+                    } label: {
+                        Label("从头播放", systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color(white: 0.14), in: Capsule())
+                    }
+                }
+
                 Button {
                     guard !isBusyEnding else { return }
                     isBusyEnding = true
                     triggerLightHaptic()
                     onSwitchToLocal()
                 } label: {
-                    Label("切回本机继续看", systemImage: "iphone.and.arrow.forward")
-                        .font(.subheadline.weight(.semibold))
+                    Label("切回手机继续看", systemImage: "iphone.and.arrow.forward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 9)
+                        .background(Color(white: 0.18), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.1), lineWidth: 1))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.white.opacity(0.18))
-                .foregroundStyle(.white)
-                .disabled(isBusyEnding)
-
-                Button(role: .destructive) {
-                    guard !isBusyEnding else { return }
-                    isBusyEnding = true
-                    triggerLightHaptic()
-                    onEndCast()
-                } label: {
-                    Label("结束投屏", systemImage: "stop.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
-                .buttonStyle(.bordered)
-                .tint(.red)
                 .disabled(isBusyEnding)
             }
 
-            Text("手机屏幕已防休眠 · 请保持 OpenList 留在前台以维持局域网原画传输")
+            Text("屏幕常亮防休眠已开启 · 请保持 OpenList 在前台以高速直传")
                 .font(.caption2)
-                .foregroundStyle(.white.opacity(0.5))
+                .foregroundStyle(.white.opacity(0.42))
                 .multilineTextAlignment(.center)
         }
-        .padding(.top, 4)
     }
 
-    // MARK: - Actions
+    // MARK: - Touchpad Gesture Handling
+
+    private func handleTouchpadDragChanged(_ value: DragGesture.Value, size: CGSize) {
+        if padDragAxis == nil {
+            let dx = abs(value.translation.width)
+            let dy = abs(value.translation.height)
+            if dx >= dy {
+                padDragAxis = .horizontalSeek
+                padStartTime = currentTime
+                isScrubbing = true
+            } else if supportsDLNAVolume {
+                padDragAxis = .verticalVolume
+                padStartVolume = Double(dlna.volume)
+            } else {
+                padDragAxis = .horizontalSeek
+                padStartTime = currentTime
+                isScrubbing = true
+            }
+        }
+
+        switch padDragAxis {
+        case .horizontalSeek:
+            let span = max(size.width, 200)
+            let delta = (Double(value.translation.width) / Double(span)) * 180.0
+            let upper = max(duration, padStartTime + max(delta, 0))
+            let target = max(0, min(upper, padStartTime + delta))
+            scrubTime = target
+            let signedDelta = Int((target - padStartTime).rounded())
+            let signPrefix = signedDelta >= 0 ? "+" : ""
+            padHUDIcon = signedDelta >= 0 ? "goforward" : "gobackward"
+            padHUDText = "\(CastNetworkUtils.formatTime(target)) (\(signPrefix)\(signedDelta)s)"
+        case .verticalVolume:
+            let span = max(size.height, 160)
+            let delta = (Double(-value.translation.height) / Double(span)) * 60.0
+            let nextVol = Int(max(0, min(100, (padStartVolume + delta).rounded())))
+            dlna.volume = nextVol
+            padHUDIcon = nextVol == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
+            padHUDText = "音量 \(nextVol)%"
+        case .none:
+            break
+        }
+    }
+
+    private func handleTouchpadDragEnded(_ value: DragGesture.Value, size: CGSize) {
+        switch padDragAxis {
+        case .horizontalSeek:
+            triggerLightHaptic()
+            seekAbsolute(scrubTime)
+            isScrubbing = false
+        case .verticalVolume:
+            triggerLightHaptic()
+            Task { await dlna.setVolume(dlna.volume) }
+        case .none:
+            break
+        }
+        padDragAxis = nil
+        schedulePadHUDClear(delayNs: 850_000_000)
+    }
+
+    private func flashPadHUD(icon: String, text: String) {
+        withAnimation(.easeOut(duration: 0.12)) {
+            padHUDIcon = icon
+            padHUDText = text
+        }
+        schedulePadHUDClear(delayNs: 850_000_000)
+    }
+
+    private func schedulePadHUDClear(delayNs: UInt64) {
+        padClearTask?.cancel()
+        padClearTask = Task {
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    padHUDText = nil
+                    padHUDIcon = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Transport Actions
 
     private func togglePlayPause() {
         if isDLNA {
