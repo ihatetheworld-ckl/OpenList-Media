@@ -1492,18 +1492,54 @@ final class DLNADiscoveryEngine: ObservableObject {
             let recentHosts = self.devices.map(\.host).filter { !$0.isEmpty }
             let bonjourHosts = await bonjourTask.value
 
-            let locations = await Task.detached(priority: .userInitiated) {
+            let ssdpLocations = await Task.detached(priority: .userInitiated) {
                 Self.runSSDPSweep(wifiIP: wifiIP, priorityHosts: bonjourHosts + recentHosts)
             }.value
 
+            var candidateHosts = Set<String>()
+            for h in bonjourHosts + recentHosts where !h.isEmpty {
+                candidateHosts.insert(h)
+            }
+            for loc in ssdpLocations {
+                if let host = loc.host, !host.isEmpty {
+                    candidateHosts.insert(host)
+                }
+            }
+
+            var candidateURLs: [URL] = []
+            for host in candidateHosts {
+                if let tvReceiverURL = URL(string: "http://\(host):5249/description.xml") {
+                    candidateURLs.append(tvReceiverURL)
+                }
+            }
+            for loc in ssdpLocations {
+                if !candidateURLs.contains(loc) {
+                    candidateURLs.append(loc)
+                }
+            }
+
             var resolved: [DLNADevice] = []
-            for loc in locations {
-                if Task.isCancelled { break }
-                if let dev = await fetchAndParseDescription(locationURL: loc) {
+            await withTaskGroup(of: DLNADevice?.self) { group in
+                for loc in candidateURLs {
+                    group.addTask {
+                        await self.fetchAndParseDescription(locationURL: loc)
+                    }
+                }
+                for await maybeDev in group {
+                    guard let dev = maybeDev else { continue }
                     if !resolved.contains(where: { $0.id == dev.id || $0.avTransportControlURL == dev.avTransportControlURL }) {
                         resolved.append(dev)
                     }
                 }
+            }
+
+            resolved.sort { lhs, rhs in
+                let lhsOpenList = (lhs.manufacturer == "OpenList" || lhs.friendlyName.contains("OpenList"))
+                let rhsOpenList = (rhs.manufacturer == "OpenList" || rhs.friendlyName.contains("OpenList"))
+                if lhsOpenList != rhsOpenList {
+                    return lhsOpenList && !rhsOpenList
+                }
+                return lhs.friendlyName < rhs.friendlyName
             }
 
             if Task.isCancelled { return }
@@ -1540,6 +1576,12 @@ final class DLNADiscoveryEngine: ObservableObject {
         }
 
         let hostPart = trimmed.split(separator: ":").first.map(String.init) ?? trimmed
+        if let openListURL = URL(string: "http://\(hostPart):5249/description.xml"),
+           let directDev = await fetchAndParseDescription(locationURL: openListURL) {
+            addOrUpdateDevice(directDev)
+            return directDev
+        }
+
         let locations = await Task.detached(priority: .userInitiated) {
             Self.runSSDPSweep(wifiIP: CastNetworkUtils.activeWiFiIPv4Address() ?? "0.0.0.0", singleHost: hostPart)
         }.value
@@ -1570,7 +1612,7 @@ final class DLNADiscoveryEngine: ObservableObject {
 
     private func collectBonjourHosts(timeout: TimeInterval) async -> [String] {
         let collector = BonjourHostCollector()
-        let types = ["_airplay._tcp", "_raop._tcp"]
+        let types = ["_openlist-cast._tcp", "_airplay._tcp", "_raop._tcp"]
         var browsers: [NWBrowser] = []
 
         for serviceType in types {
