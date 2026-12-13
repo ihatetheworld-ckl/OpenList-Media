@@ -695,6 +695,8 @@ struct MediaDetailView: View {
     @State private var isLoadingVersionItems = false
     @State private var isLoadingChildren = false
     @State private var showRematchSheet = false
+    @State private var castItem: PlaybackItem?
+    @State private var isPreparingCast = false
 
     private var meta: MediaMetadata? {
         metaStore.metadata(for: item.path)
@@ -872,6 +874,19 @@ struct MediaDetailView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.large)
+
+                                Button {
+                                    prepareCast(path: primary.path, isDirectory: false)
+                                } label: {
+                                    if isPreparingCast {
+                                        ProgressView()
+                                    } else {
+                                        Label("投屏", systemImage: "airplayvideo")
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.large)
+                                .disabled(isPreparingCast)
                             } else if item.isDir {
                                 Button {
                                     store.playDirectoryPrimaryVideo(at: item.path)
@@ -881,6 +896,19 @@ struct MediaDetailView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.large)
+
+                                Button {
+                                    prepareCast(path: item.path, isDirectory: true)
+                                } label: {
+                                    if isPreparingCast {
+                                        ProgressView()
+                                    } else {
+                                        Label("投屏", systemImage: "airplayvideo")
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.large)
+                                .disabled(isPreparingCast)
                             }
                         }
 
@@ -1042,8 +1070,30 @@ struct MediaDetailView: View {
         .sheet(isPresented: $showRematchSheet) {
             MediaRematchSheet(item: item, metaStore: metaStore)
         }
+        .sheet(item: $castItem) { playback in
+            CastControlSheet(item: playback, initialTime: playback.initialPosition) { _ in
+                castItem = nil
+            }
+        }
         .task(id: item.path) {
             await loadDetailContents()
+        }
+    }
+
+    private func prepareCast(path: String, isDirectory: Bool) {
+        guard !isPreparingCast else { return }
+        isPreparingCast = true
+        Task {
+            defer { isPreparingCast = false }
+            do {
+                if isDirectory {
+                    castItem = try await store.resolveDirectoryPrimaryPlaybackItem(at: path)
+                } else {
+                    castItem = try await store.resolvePlaybackItem(at: path)
+                }
+            } catch {
+                store.alertMessage = "准备投屏失败：\(error.localizedDescription)"
+            }
         }
     }
 

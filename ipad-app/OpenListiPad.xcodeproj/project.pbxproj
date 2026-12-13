@@ -19,6 +19,8 @@
 		73FCFC90F0C19A75784DCACA /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A0BB60DE760BEE0777B5411B /* Metal.framework */; };
 		75744908063E4FCF98D648D5 /* OpenListClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF0C2C883D62F53A0AF959E5 /* OpenListClient.swift */; };
 		7B2C0EE9764E6E81AA0AE66A /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8F270533EC68C7DA28D7E70E /* AVFoundation.framework */; };
+		A373C2EACBB5C8388EEA4FD8 /* AVKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 95CBC2F956E340FBF263CE4D /* AVKit.framework */; };
+		B4470B8799D6EA236261DD8A /* CastManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5281125F261B04B8825AF9D /* CastManager.swift */; };
 		B64CF2BF3D49426C1DD213E4 /* NativeMediaViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9560F4183487CBC1A2DF4765 /* NativeMediaViews.swift */; };
 		B738892C63D2548CFA74BB5A /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6FC2FB0472423028725B14E5 /* Security.framework */; };
 		C11B18BACD1548BF511DAF55 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5E4E3944B99CBD1003E0F8F8 /* WebKit.framework */; };
@@ -27,6 +29,7 @@
 		DD19082FDEC4A18B55EEE915 /* SyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0AA1E215D0468B4C54F3ECA /* SyncSettingsView.swift */; };
 		DF31FA465034E57FE6DC25E4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5970F330594E5D100E804A19 /* Assets.xcassets */; };
 		E9B3191C77A64CE2DF0C36D2 /* OpenListServerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64F00C534144B3BDF4A638A4 /* OpenListServerManager.swift */; };
+		EEE65CDC30DD8D43EF0F9A9E /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6F317B9328DACC8B388EF28D /* Network.framework */; };
 		F11D5DFB322CA9E433BE30EC /* CloudSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB461DCBAED75668D288FBAA /* CloudSyncManager.swift */; };
 		F781DED5D3BB7FF347D09EE6 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = C2B0B1B5BD68A94609092BF3 /* Fonts */; };
 /* End PBXBuildFile section */
@@ -42,9 +45,11 @@
 		64F00C534144B3BDF4A638A4 /* OpenListServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenListServerManager.swift; sourceTree = "<group>"; };
 		68E21E49829E28F9B520AC48 /* MPVMetalController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPVMetalController.swift; sourceTree = "<group>"; };
 		6D5796564059B130218A03DC /* MPVPlayerScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPVPlayerScreen.swift; sourceTree = "<group>"; };
+		6F317B9328DACC8B388EF28D /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
 		6FC2FB0472423028725B14E5 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		8F270533EC68C7DA28D7E70E /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		9560F4183487CBC1A2DF4765 /* NativeMediaViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMediaViews.swift; sourceTree = "<group>"; };
+		95CBC2F956E340FBF263CE4D /* AVKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVKit.framework; path = System/Library/Frameworks/AVKit.framework; sourceTree = SDKROOT; };
 		A0BB60DE760BEE0777B5411B /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		AB461DCBAED75668D288FBAA /* CloudSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncManager.swift; sourceTree = "<group>"; };
 		B36D8458B3ADEE18250F2DBC /* OpenListiPadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenListiPadApp.swift; sourceTree = "<group>"; };
@@ -54,6 +59,7 @@
 		CEFBEEE41C38C856CF555DC9 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		CF0C2C883D62F53A0AF959E5 /* OpenListClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenListClient.swift; sourceTree = "<group>"; };
 		D56B3679FAEDE63D89E81CA5 /* MediaLibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaLibraryStore.swift; sourceTree = "<group>"; };
+		E5281125F261B04B8825AF9D /* CastManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastManager.swift; sourceTree = "<group>"; };
 		FA0065ADC2ACCD98D9CC3A68 /* MetalLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalLayer.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -68,7 +74,9 @@
 				B738892C63D2548CFA74BB5A /* Security.framework in Frameworks */,
 				C11B18BACD1548BF511DAF55 /* WebKit.framework in Frameworks */,
 				7B2C0EE9764E6E81AA0AE66A /* AVFoundation.framework in Frameworks */,
+				A373C2EACBB5C8388EEA4FD8 /* AVKit.framework in Frameworks */,
 				73FCFC90F0C19A75784DCACA /* Metal.framework in Frameworks */,
+				EEE65CDC30DD8D43EF0F9A9E /* Network.framework in Frameworks */,
 				0390110B25133C153153E0FB /* VideoToolbox.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -91,9 +99,11 @@
 			isa = PBXGroup;
 			children = (
 				8F270533EC68C7DA28D7E70E /* AVFoundation.framework */,
+				95CBC2F956E340FBF263CE4D /* AVKit.framework */,
 				02EB6CD67B54F4FF577C2763 /* libresolv.tbd */,
 				CEFBEEE41C38C856CF555DC9 /* libsqlite3.tbd */,
 				A0BB60DE760BEE0777B5411B /* Metal.framework */,
+				6F317B9328DACC8B388EF28D /* Network.framework */,
 				6FC2FB0472423028725B14E5 /* Security.framework */,
 				00435C3665EF565EDA08A1B2 /* VideoToolbox.framework */,
 				5E4E3944B99CBD1003E0F8F8 /* WebKit.framework */,
@@ -105,6 +115,7 @@
 			isa = PBXGroup;
 			children = (
 				5970F330594E5D100E804A19 /* Assets.xcassets */,
+				E5281125F261B04B8825AF9D /* CastManager.swift */,
 				AB461DCBAED75668D288FBAA /* CloudSyncManager.swift */,
 				D56B3679FAEDE63D89E81CA5 /* MediaLibraryStore.swift */,
 				FA0065ADC2ACCD98D9CC3A68 /* MetalLayer.swift */,
@@ -207,6 +218,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B4470B8799D6EA236261DD8A /* CastManager.swift in Sources */,
 				F11D5DFB322CA9E433BE30EC /* CloudSyncManager.swift in Sources */,
 				04EF9DE593355A6E6EAE3F3C /* MPVMetalController.swift in Sources */,
 				3AC81EC3881886FB4D8F78E1 /* MPVPlayerScreen.swift in Sources */,
@@ -232,6 +244,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = W6NQ3G4A96;
 				ENABLE_BITCODE = NO;
+				ENABLE_DEBUG_DYLIB = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList",
@@ -389,6 +402,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = W6NQ3G4A96;
 				ENABLE_BITCODE = NO;
+				ENABLE_DEBUG_DYLIB = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/OpenListiPad/Vendor/OpenList",

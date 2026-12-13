@@ -251,27 +251,39 @@ final class MediaLibraryStore: ObservableObject {
 
     // MARK: - Playback
 
+    func resolvePlaybackItem(at path: String, authorizedURL: URL? = nil) async throws -> PlaybackItem {
+        try await OpenListServerManager.shared.ensureRunning()
+        let password = OpenListServerManager.shared.adminPassword()
+        let client = try await OpenListClient.connect(session, password: password)
+        let details = try await client.file(at: path)
+        let videoURL = authorizedURL ?? client.originalURL(for: path, details: details)
+        let subtitleURL = try? await client.subtitle(for: details, at: path)
+        let resumePos = CloudSyncManager.shared.savedProgress(for: path)?.position ?? 0
+        return PlaybackItem(
+            videoPath: path,
+            title: details.name,
+            videoURL: videoURL,
+            subtitleURL: subtitleURL,
+            fileSize: details.size,
+            initialPosition: resumePos
+        )
+    }
+
+    func resolveDirectoryPrimaryPlaybackItem(at dirPath: String) async throws -> PlaybackItem {
+        let entries = try await listDirectory(path: dirPath, forceRefresh: false)
+        guard let biggest = entries.filter(\.isVideo).max(by: { $0.size < $1.size }) else {
+            throw OpenListError("该目录下暂未找到可播放视频文件。")
+        }
+        return try await resolvePlaybackItem(at: biggest.path)
+    }
+
     func playVideo(at path: String, authorizedURL: URL? = nil) {
         guard !isPreparingPlayback else { return }
         isPreparingPlayback = true
         Task {
             defer { isPreparingPlayback = false }
             do {
-                try await OpenListServerManager.shared.ensureRunning()
-                let password = OpenListServerManager.shared.adminPassword()
-                let client = try await OpenListClient.connect(session, password: password)
-                let details = try await client.file(at: path)
-                let videoURL = authorizedURL ?? client.originalURL(for: path, details: details)
-                let subtitleURL = try? await client.subtitle(for: details, at: path)
-                let resumePos = CloudSyncManager.shared.savedProgress(for: path)?.position ?? 0
-                activePlayback = PlaybackItem(
-                    videoPath: path,
-                    title: details.name,
-                    videoURL: videoURL,
-                    subtitleURL: subtitleURL,
-                    fileSize: details.size,
-                    initialPosition: resumePos
-                )
+                activePlayback = try await resolvePlaybackItem(at: path, authorizedURL: authorizedURL)
             } catch {
                 alertMessage = "无法打开原画视频：\(error.localizedDescription)"
             }
@@ -279,14 +291,12 @@ final class MediaLibraryStore: ObservableObject {
     }
 
     func playDirectoryPrimaryVideo(at dirPath: String) {
+        guard !isPreparingPlayback else { return }
+        isPreparingPlayback = true
         Task {
+            defer { isPreparingPlayback = false }
             do {
-                let entries = try await listDirectory(path: dirPath, forceRefresh: false)
-                if let biggest = entries.filter(\.isVideo).max(by: { $0.size < $1.size }) {
-                    playVideo(at: biggest.path)
-                } else {
-                    alertMessage = "该目录下暂未找到可播放视频文件。"
-                }
+                activePlayback = try await resolveDirectoryPrimaryPlaybackItem(at: dirPath)
             } catch {
                 alertMessage = error.localizedDescription
             }

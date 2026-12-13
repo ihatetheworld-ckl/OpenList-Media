@@ -69,6 +69,11 @@ final class MPVPlayerState: ObservableObject {
         controller?.togglePause()
     }
 
+    func setPaused(_ paused: Bool) {
+        isPaused = paused
+        controller?.setPaused(paused)
+    }
+
     func seek(to seconds: Double) {
         let clamped = max(0, min(duration > 0 ? duration : seconds, seconds))
         currentTime = clamped
@@ -316,6 +321,13 @@ final class MPVMetalViewController: UIViewController {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDestroyed else { return }
             self.runCommand(handle, "cycle", ["pause"])
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            mpv_set_property_string(handle, "pause", paused ? "yes" : "no")
         }
     }
 

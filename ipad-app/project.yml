@@ -49,6 +49,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: W6NQ3G4A96
         ENABLE_BITCODE: NO
+        ENABLE_DEBUG_DYLIB: NO
         SWIFT_VERSION: "5.0"
     dependencies:
       - package: MPVKit
@@ -58,5 +59,7 @@ targets:
       - sdk: Security.framework
       - sdk: WebKit.framework
       - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
       - sdk: Metal.framework
+      - sdk: Network.framework
       - sdk: VideoToolbox.framework

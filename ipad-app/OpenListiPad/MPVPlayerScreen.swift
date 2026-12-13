@@ -43,6 +43,8 @@ struct MPVPlayerScreen: View {
     @State private var dragMode: DragMode?
     @State private var dragStartValue: Double = 0
     @State private var volumeSlider: UISlider?
+    @State private var showCastSheet = false
+    @State private var wasPausedBeforeCast = false
 
     private let speeds: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var isCompact: Bool { hSizeClass == .compact }
@@ -180,6 +182,18 @@ struct MPVPlayerScreen: View {
         .onDisappear {
             hideTask?.cancel()
             state.shutdown()
+        }
+        .sheet(isPresented: $showCastSheet) {
+            CastControlSheet(item: item, initialTime: state.currentTime) { latestCastTime in
+                showCastSheet = false
+                if let latestCastTime, latestCastTime > 1 {
+                    state.seek(to: latestCastTime)
+                }
+                if !wasPausedBeforeCast {
+                    state.setPaused(false)
+                }
+                scheduleAutoHide()
+            }
         }
     }
 
@@ -323,6 +337,17 @@ struct MPVPlayerScreen: View {
     @ViewBuilder
     private var regularMenus: some View {
         Button {
+            openCastSheet()
+        } label: {
+            Label("投屏", systemImage: "airplayvideo")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.45), in: Capsule())
+        }
+
+        Button {
             toggleOrientation()
             scheduleAutoHide()
         } label: {
@@ -354,6 +379,16 @@ struct MPVPlayerScreen: View {
 
     @ViewBuilder
     private var compactMenus: some View {
+        Button {
+            openCastSheet()
+        } label: {
+            Image(systemName: "airplayvideo")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(.black.opacity(0.45), in: Circle())
+        }
+
         speedMenu(compact: true)
         if !state.audioTracks.isEmpty { audioMenu(compact: true) }
         subtitleMenu(compact: true)
@@ -561,6 +596,13 @@ struct MPVPlayerScreen: View {
                 if gestureHintText == text { gestureHintText = nil }
             }
         }
+    }
+
+    private func openCastSheet() {
+        wasPausedBeforeCast = state.isPaused
+        state.setPaused(true)
+        hideTask?.cancel()
+        showCastSheet = true
     }
 
     private func toggleOrientation() {

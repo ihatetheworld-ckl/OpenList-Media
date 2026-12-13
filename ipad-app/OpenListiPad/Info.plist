@@ -43,7 +43,14 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>OpenList 需要访问本地回环服务与局域网以加载和播放原画视频。</string>
+	<string>OpenList 需要局域网权限以连接本机媒体服务，并搜索与投屏到局域网内的智能电视（DLNA / AirPlay）。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_http._tcp</string>
+	</array>
 	<key>UIAppFonts</key>
 	<array>
 		<string>Fonts/STHEITI.ttf</string>
