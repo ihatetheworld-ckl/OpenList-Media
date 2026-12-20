@@ -102,6 +102,7 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     }
 
     private var mpv: MPVLib? = null
+    private var localProxy: LocalPlaybackProxy? = null
     private lateinit var videoPath: String
     private lateinit var title: String
     private lateinit var videoUrl: String
@@ -193,14 +194,15 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
         // 80GB+ UHD Remux streaming cache
         instance.setOptionString("cache", "yes")
-        instance.setOptionString("cache-secs", "30")
-        instance.setOptionString("demuxer-readahead-secs", "30")
-        instance.setOptionString("demuxer-max-bytes", "256MiB")
+        instance.setOptionString("cache-secs", "60")
+        instance.setOptionString("demuxer-readahead-secs", "45")
+        instance.setOptionString("demuxer-max-bytes", "320MiB")
         instance.setOptionString("demuxer-max-back-bytes", "64MiB")
         instance.setOptionString("stream-buffer-size", "4MiB")
         instance.setOptionString("cache-pause", "yes")
         instance.setOptionString("cache-pause-initial", "yes")
-        instance.setOptionString("cache-pause-wait", "3")
+        instance.setOptionString("cache-pause-wait", "5")
+        instance.setOptionString("demuxer-hysteresis-secs", "8")
         instance.setOptionString("network-timeout", "30")
         instance.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,tcp_nodelay=1")
 
@@ -237,7 +239,14 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         instance.observeProperty("hwdec-current", MPVLib.MpvFormat.MPV_FORMAT_STRING)
         instance.observeProperty("track-list", MPVLib.MpvFormat.MPV_FORMAT_STRING)
 
-        instance.command(arrayOf("loadfile", videoUrl, "replace"))
+        val playUrl = if (fileSize > 0L) {
+            runCatching {
+                LocalPlaybackProxy(videoUrl, fileSize, title).also { localProxy = it }.start()
+            }.getOrDefault(videoUrl)
+        } else {
+            videoUrl
+        }
+        instance.command(arrayOf("loadfile", playUrl, "replace"))
     }
 
     override fun event(eventId: Int) {
@@ -385,6 +394,8 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             it.destroy()
         }
         mpv = null
+        localProxy?.stop()
+        localProxy = null
         super.onDestroy()
     }
 

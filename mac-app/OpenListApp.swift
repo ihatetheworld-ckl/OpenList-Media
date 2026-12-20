@@ -417,7 +417,18 @@ final class MacBackendController: ObservableObject {
         let client = try await OpenListClient.connect(session)
         let video = try await client.file(at: path)
         let subtitles = (try? await client.allSubtitles(for: video, at: path)) ?? []
-        try openIINA(client.originalURL(for: path, details: video), path: path, title: video.name, subtitles: subtitles, startAt: startAt)
+        let original = client.originalURL(for: path, details: video)
+        var playbackURL = original
+        if video.size > 0 {
+            if let proxied = try? await MacLocalPlaybackProxy.shared.start(
+                upstreamURL: original,
+                fileSize: video.size,
+                fileName: video.name
+            ) {
+                playbackURL = proxied
+            }
+        }
+        try openIINA(playbackURL, path: path, title: video.name, subtitles: subtitles, startAt: startAt)
     }
 
     func resolveCastItem(at path: String, authorizedURL: URL? = nil) async throws -> MacCastItem {
@@ -458,7 +469,22 @@ final class MacBackendController: ObservableObject {
         guard fm.isExecutableFile(atPath: helper.path) else {
             throw OpenListError("这份 IINA 缺少播放启动程序。")
         }
-        var args = ["--no-stdin", "--mpv-force-media-title=\(title)"]
+        var args = [
+            "--no-stdin",
+            "--mpv-force-media-title=\(title)",
+            "--mpv-cache=yes",
+            "--mpv-cache-secs=120",
+            "--mpv-demuxer-readahead-secs=60",
+            "--mpv-demuxer-max-bytes=512MiB",
+            "--mpv-demuxer-max-back-bytes=128MiB",
+            "--mpv-stream-buffer-size=4MiB",
+            "--mpv-cache-pause=yes",
+            "--mpv-cache-pause-initial=yes",
+            "--mpv-cache-pause-wait=5",
+            "--mpv-demuxer-hysteresis-secs=10",
+            "--mpv-network-timeout=30",
+            "--mpv-stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,tcp_nodelay=1",
+        ]
         if !subtitles.isEmpty {
             let paths = subtitles.map(\.localURL.path).joined(separator: ":")
             args += ["--mpv-sub-files=\(paths)", "--mpv-sid=auto"]
@@ -512,6 +538,7 @@ final class MacAppLifecycleDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MacLocalPlaybackProxy.shared.stop()
         Task { @MainActor in
             MacBackendController.shared.terminateBackend()
         }

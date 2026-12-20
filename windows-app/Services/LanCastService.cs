@@ -657,8 +657,8 @@ public sealed class LanCastService
 
     private sealed class ChunkCache : IDisposable
     {
-        private const long ChunkSize = 2L * 1024 * 1024;
-        private const int MaxChunks = 8; // 16 MB
+        private const long ChunkSize = 4L * 1024 * 1024;
+        private const int MaxChunks = 10; // 40 MB
 
         private readonly HttpClient _http;
         private readonly string _upstream;
@@ -711,7 +711,7 @@ public sealed class LanCastService
         {
             if (_totalSize <= 0) return;
             long totalChunks = (_totalSize + ChunkSize - 1) / ChunkSize;
-            for (int d = 1; d <= 3; d++)
+            for (int d = 1; d <= 4; d++)
             {
                 long next = current + d;
                 if (next >= totalChunks) break;
@@ -775,11 +775,27 @@ public sealed class LanCastService
 
         private async Task<byte[]> FetchRangeAsync(long start, long end)
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, _upstream);
-            req.Headers.Range = new RangeHeaderValue(start, end);
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead);
-            resp.EnsureSuccessStatusCode();
-            return await resp.Content.ReadAsByteArrayAsync();
+            int[] backoffsMs = [0, 200, 500];
+            Exception? lastError = null;
+            foreach (var delayMs in backoffsMs)
+            {
+                if (delayMs > 0) await Task.Delay(delayMs);
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, _upstream);
+                    req.Headers.Range = new RangeHeaderValue(start, end);
+                    using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead);
+                    resp.EnsureSuccessStatusCode();
+                    var data = await resp.Content.ReadAsByteArrayAsync();
+                    if (data.Length > 0) return data;
+                    throw new IOException("Empty upstream chunk");
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                }
+            }
+            throw lastError ?? new IOException("Upstream range fetch failed");
         }
 
         public void Dispose()

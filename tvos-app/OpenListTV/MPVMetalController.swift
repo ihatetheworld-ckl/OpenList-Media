@@ -2,6 +2,7 @@ import AVFoundation
 import CoreText
 import Foundation
 import Libmpv
+import Network
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -109,6 +110,7 @@ final class MPVMetalViewController: UIViewController {
 
     private var metalLayer = MetalLayer()
     private var mpv: OpaquePointer?
+    private var localProxy: TVLocalPlaybackProxy?
     private let queue = DispatchQueue(label: "com.openlist.mpv.queue", qos: .userInitiated)
     private var isDestroyed = false
 
@@ -250,8 +252,8 @@ final class MPVMetalViewController: UIViewController {
         checkError(mpv_set_option_string(handle, "stream-buffer-size", profile.streamBufferSize))
         checkError(mpv_set_option_string(handle, "cache-pause", "yes"))
         checkError(mpv_set_option_string(handle, "cache-pause-initial", "yes"))
-        checkError(mpv_set_option_string(handle, "cache-pause-wait", "3"))
-        checkError(mpv_set_option_string(handle, "demuxer-hysteresis-secs", "5"))
+        checkError(mpv_set_option_string(handle, "cache-pause-wait", "5"))
+        checkError(mpv_set_option_string(handle, "demuxer-hysteresis-secs", "8"))
         checkError(mpv_set_option_string(handle, "network-timeout", "30"))
         checkError(mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,tcp_nodelay=1"))
 
@@ -307,9 +309,41 @@ final class MPVMetalViewController: UIViewController {
     }
 
     private func loadMedia() {
-        queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
-            self.runCommand(handle, "loadfile", [self.item.videoURL.absoluteString, "replace"])
+        let targetItem = self.item
+        guard targetItem.fileSize > 0 else {
+            queue.async { [weak self] in
+                guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+                self.runCommand(handle, "loadfile", [targetItem.videoURL.absoluteString, "replace"])
+            }
+            return
+        }
+        let chunkSize: Int64
+        let maxChunks: Int
+        let prefetchAhead: Int
+        switch TVDeviceProfile.current.tier {
+        case .hdLegacy:
+            chunkSize = 2 * 1024 * 1024; maxChunks = 6; prefetchAhead = 2 // 12 MB
+        case .tv4kMid:
+            chunkSize = 4 * 1024 * 1024; maxChunks = 6; prefetchAhead = 3 // 24 MB
+        case .tv4kHigh:
+            chunkSize = 4 * 1024 * 1024; maxChunks = 8; prefetchAhead = 4 // 32 MB
+        }
+        let proxy = TVLocalPlaybackProxy(
+            upstreamURL: targetItem.videoURL,
+            fileSize: targetItem.fileSize,
+            fileName: targetItem.title,
+            chunkSize: chunkSize,
+            maxChunks: maxChunks,
+            prefetchAhead: prefetchAhead
+        )
+        self.localProxy = proxy
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let playURL = (try? await proxy.start()) ?? targetItem.videoURL
+            guard let self else { proxy.stop(); return }
+            self.queue.async { [weak self] in
+                guard let self, let handle = self.mpv, !self.isDestroyed else { proxy.stop(); return }
+                self.runCommand(handle, "loadfile", [playURL.absoluteString, "replace"])
+            }
         }
     }
 
@@ -372,6 +406,9 @@ final class MPVMetalViewController: UIViewController {
             UIApplication.shared.isIdleTimerDisabled = false
         }
         var finalPos: Double = 0
+        let proxyToStop = localProxy
+        localProxy = nil
+        proxyToStop?.stop()
         var finalDur: Double = 0
         var didTearDown = false
         queue.sync {
@@ -614,4 +651,372 @@ struct MPVMetalView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: MPVMetalViewController, context: Context) {}
+}
+
+// MARK: - Tier-Adaptive Loopback Prefetch Proxy for Apple TV
+
+private final class TVProxyResumeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
+private final class TVPlaybackChunkStore: @unchecked Sendable {
+    let chunkSize: Int64
+    private let maxChunks: Int
+    private let lock = NSLock()
+    private var chunks: [Int64: Data] = [:]
+    private var lru: [Int64] = []
+    private var inflight: [Int64: Task<Data, Error>] = [:]
+    private var closed = false
+
+    init(chunkSize: Int64, maxChunks: Int) {
+        self.chunkSize = chunkSize
+        self.maxChunks = maxChunks
+    }
+
+    func reset() {
+        let tasks: [Task<Data, Error>] = lock.withLock {
+            closed = true
+            let list = Array(inflight.values)
+            inflight.removeAll(); chunks.removeAll(); lru.removeAll()
+            return list
+        }
+        tasks.forEach { $0.cancel() }
+    }
+
+    func cached(_ index: Int64) -> Data? {
+        lock.withLock {
+            guard let d = chunks[index] else { return nil }
+            if let pos = lru.firstIndex(of: index) { lru.remove(at: pos) }
+            lru.append(index)
+            return d
+        }
+    }
+
+    func store(_ index: Int64, data: Data) {
+        lock.withLock {
+            guard !closed else { return }
+            chunks[index] = data
+            if let pos = lru.firstIndex(of: index) { lru.remove(at: pos) }
+            lru.append(index)
+            while lru.count > maxChunks { chunks.removeValue(forKey: lru.removeFirst()) }
+        }
+    }
+
+    func task(for index: Int64, make: () -> Task<Data, Error>) -> Task<Data, Error>? {
+        lock.withLock {
+            guard !closed else { return nil }
+            if let existing = inflight[index] { return existing }
+            let created = make()
+            inflight[index] = created
+            return created
+        }
+    }
+
+    func finish(_ index: Int64) { _ = lock.withLock { inflight.removeValue(forKey: index) } }
+    func skipPrefetch(_ index: Int64) -> Bool { lock.withLock { closed || chunks[index] != nil || inflight[index] != nil } }
+}
+
+private final class TVLocalPlaybackProxy: @unchecked Sendable {
+    private let upstreamURL: URL
+    private let fileSize: Int64
+    private let videoExt: String
+    private let store: TVPlaybackChunkStore
+    private let prefetchAhead: Int
+    private let queue = DispatchQueue(label: "com.openlist.tv-playback-proxy", qos: .userInitiated)
+    private let session: URLSession
+    private let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
+    private let lock = NSLock()
+    private var listener: NWListener?
+
+    init(upstreamURL: URL, fileSize: Int64, fileName: String, chunkSize: Int64, maxChunks: Int, prefetchAhead: Int) {
+        if var comps = URLComponents(url: upstreamURL, resolvingAgainstBaseURL: false),
+           comps.host == "localhost" || comps.host == "127.0.0.1" {
+            comps.host = "127.0.0.1"
+            self.upstreamURL = comps.url ?? upstreamURL
+        } else {
+            self.upstreamURL = upstreamURL
+        }
+        self.fileSize = fileSize
+        let rawExt = (fileName as NSString).pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        self.videoExt = rawExt.isEmpty ? "mp4" : rawExt
+        self.store = TVPlaybackChunkStore(chunkSize: chunkSize, maxChunks: maxChunks)
+        self.prefetchAhead = prefetchAhead
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 120
+        cfg.httpMaximumConnectionsPerHost = max(2, prefetchAhead + 1)
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func start() async throws -> URL {
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let nwListener = try NWListener(using: params)
+        lock.withLock { listener = nwListener }
+
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let flag = TVProxyResumeFlag()
+            nwListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let p = nwListener.port?.rawValue, flag.claim() { cont.resume(returning: p) }
+                case .failed(let err):
+                    if flag.claim() { cont.resume(throwing: err) }
+                default: break
+                }
+            }
+            nwListener.newConnectionHandler = { [weak self] conn in self?.serve(conn) }
+            nwListener.start(queue: self.queue)
+        }
+
+        prewarm()
+        guard let url = URL(string: "http://127.0.0.1:\(port)/stream/\(token)/video.\(videoExt)") else {
+            stop(); return upstreamURL
+        }
+        return url
+    }
+
+    func stop() {
+        let l = lock.withLock { () -> NWListener? in
+            let cur = listener; listener = nil; return cur
+        }
+        l?.cancel()
+        store.reset()
+        session.invalidateAndCancel()
+    }
+
+    private func prewarm() {
+        guard fileSize > 0 else { return }
+        let totalChunks = (fileSize + store.chunkSize - 1) / store.chunkSize
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            _ = try? await self.chunk(0)
+            if totalChunks > 1 { _ = try? await self.chunk(totalChunks - 1) }
+        }
+    }
+
+    private func readSlice(offset: Int64, maxLen: Int) async throws -> Data {
+        guard offset < fileSize else { return Data() }
+        let idx = offset / store.chunkSize
+        let inChunk = Int(offset % store.chunkSize)
+        let data = try await chunk(idx)
+        schedulePrefetch(after: idx)
+        guard inChunk < data.count else { return Data() }
+        return data.subdata(in: inChunk..<min(data.count, inChunk + maxLen))
+    }
+
+    private func schedulePrefetch(after index: Int64) {
+        let totalChunks = (fileSize + store.chunkSize - 1) / store.chunkSize
+        for d in 1...prefetchAhead {
+            let next = index + Int64(d)
+            guard next < totalChunks else { break }
+            if store.skipPrefetch(next) { continue }
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                _ = try? await self.chunk(next)
+            }
+        }
+    }
+
+    private func chunk(_ index: Int64) async throws -> Data {
+        if let hit = store.cached(index) { return hit }
+        let start = index * store.chunkSize
+        let end = min(fileSize - 1, start + store.chunkSize - 1)
+        let upstream = upstreamURL
+        let sess = session
+        let task = store.task(for: index) {
+            Task.detached(priority: .userInitiated) {
+                let backoffs: [UInt64] = [0, 200_000_000, 500_000_000]
+                var lastErr: Error = URLError(.unknown)
+                for delay in backoffs {
+                    if Task.isCancelled { throw CancellationError() }
+                    if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+                    if Task.isCancelled { throw CancellationError() }
+                    do {
+                        var req = URLRequest(url: upstream, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                        req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                        let (data, resp) = try await sess.data(for: req)
+                        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 { throw URLError(.badServerResponse) }
+                        if !data.isEmpty { return data }
+                    } catch {
+                        if error is CancellationError { throw error }
+                        lastErr = error
+                    }
+                }
+                throw lastErr
+            }
+        }
+        guard let task else { throw CancellationError() }
+        do {
+            let data = try await task.value
+            store.store(index, data: data)
+            store.finish(index)
+            return data
+        } catch {
+            store.finish(index)
+            throw error
+        }
+    }
+
+    private func serve(_ conn: NWConnection) {
+        TVPlaybackConnHandler(conn: conn, proxy: self, queue: queue).start()
+    }
+
+    fileprivate func videoMime() -> String {
+        switch videoExt {
+        case "mkv": return "video/x-matroska"
+        case "mov": return "video/quicktime"
+        case "ts", "m2ts": return "video/mp2t"
+        case "webm": return "video/webm"
+        case "avi": return "video/x-msvideo"
+        default: return "video/mp4"
+        }
+    }
+
+    fileprivate final class TVPlaybackConnHandler: @unchecked Sendable {
+        private let conn: NWConnection
+        private let proxy: TVLocalPlaybackProxy
+        private let queue: DispatchQueue
+        private var headerBuf = Data()
+        private var streamTask: Task<Void, Never>?
+        private var closed = false
+
+        init(conn: NWConnection, proxy: TVLocalPlaybackProxy, queue: DispatchQueue) {
+            self.conn = conn; self.proxy = proxy; self.queue = queue
+        }
+
+        func start() {
+            conn.stateUpdateHandler = { [weak self] st in
+                guard let self else { return }
+                switch st {
+                case .ready: self.readHeaders()
+                case .failed, .cancelled: self.cleanup()
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+        }
+
+        private func cleanup() {
+            guard !closed else { return }
+            closed = true
+            streamTask?.cancel(); streamTask = nil
+            conn.cancel()
+        }
+
+        private func readHeaders() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, done, err in
+                guard let self, !self.closed else { return }
+                if err != nil { self.cleanup(); return }
+                if let data { self.headerBuf.append(data) }
+                if let end = self.headerBuf.range(of: Data("\r\n\r\n".utf8)) {
+                    self.handle(self.headerBuf.subdata(in: 0..<end.lowerBound)); return
+                }
+                if done || self.headerBuf.count > 65_536 {
+                    self.sendRaw("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
+                }
+                self.readHeaders()
+            }
+        }
+
+        private func watchDisconnect() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, done, err in
+                guard let self, !self.closed else { return }
+                if done || err != nil { self.cleanup(); return }
+                self.watchDisconnect()
+            }
+        }
+
+        private func handle(_ data: Data) {
+            let lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n")
+            guard let first = lines.first else { cleanup(); return }
+            let parts = first.split(separator: " ")
+            guard parts.count >= 2 else { cleanup(); return }
+            let method = String(parts[0]).uppercased()
+            let path = (String(parts[1]).split(separator: "?").first.map(String.init)) ?? ""
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let idx = line.firstIndex(of: ":") {
+                    headers[String(line[..<idx]).trimmingCharacters(in: .whitespaces).lowercased()] =
+                        String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            if method == "OPTIONS" {
+                sendRaw("HTTP/1.1 200 OK\r\nAllow: GET, HEAD, OPTIONS\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
+            }
+            guard method == "GET" || method == "HEAD" else {
+                sendRaw("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
+            }
+            guard path.hasPrefix("/stream/\(proxy.token)/video.") else {
+                sendRaw("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
+            }
+            let total = proxy.fileSize
+            guard let (code, reason, start, end) = parseRange(headers["range"], total: total) else {
+                sendRaw("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(total)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
+            }
+            let len = end - start + 1
+            var hdr = "HTTP/1.1 \(code) \(reason)\r\nContent-Type: \(proxy.videoMime())\r\nAccept-Ranges: bytes\r\nContent-Length: \(len)\r\n"
+            if code == 206 { hdr += "Content-Range: bytes \(start)-\(end)/\(total)\r\n" }
+            hdr += "Connection: close\r\n\r\n"
+            if method == "HEAD" { sendRaw(hdr); return }
+
+            watchDisconnect()
+            streamTask = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.sendChunk(Data(hdr.utf8))
+                    var cursor = start
+                    while cursor <= end && !Task.isCancelled && !self.closed {
+                        let slice = try await self.proxy.readSlice(offset: cursor, maxLen: Int(min(Int64(256 * 1024), end - cursor + 1)))
+                        if slice.isEmpty { break }
+                        try await self.sendChunk(slice)
+                        cursor += Int64(slice.count)
+                    }
+                } catch {}
+                self.queue.async { [weak self] in self?.cleanup() }
+            }
+        }
+
+        private func sendChunk(_ data: Data) async throws {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                conn.send(content: data, completion: .contentProcessed { err in
+                    if let err { cont.resume(throwing: err) } else { cont.resume() }
+                })
+            }
+        }
+
+        private func sendRaw(_ text: String) {
+            conn.send(content: Data(text.utf8), isComplete: true, completion: .contentProcessed { [weak self] _ in self?.cleanup() })
+        }
+
+        private func parseRange(_ hdr: String?, total: Int64) -> (Int, String, Int64, Int64)? {
+            guard let hdr, !hdr.isEmpty else { return (200, "OK", 0, max(0, total - 1)) }
+            let clean = hdr.trimmingCharacters(in: .whitespaces).lowercased()
+            guard clean.hasPrefix("bytes=") else { return (200, "OK", 0, max(0, total - 1)) }
+            let spec = String(clean.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+            guard bounds.count == 2 else { return nil }
+            if bounds[0].isEmpty, let suffix = Int64(bounds[1]), suffix > 0 {
+                return (206, "Partial Content", max(0, total - suffix), max(0, total - 1))
+            }
+            guard let start = Int64(bounds[0]), start >= 0, start < total else { return nil }
+            let end: Int64
+            if bounds[1].isEmpty { end = total - 1 }
+            else if let r = Int64(bounds[1]) { end = min(total - 1, r) }
+            else { return nil }
+            guard end >= start else { return nil }
+            return (206, "Partial Content", start, end)
+        }
+    }
 }

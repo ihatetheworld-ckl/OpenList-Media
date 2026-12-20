@@ -295,16 +295,34 @@ private final class MacRelayCounters {
     }
 }
 
-// MARK: - 16 MB LRU Chunk Cache (Sync State + Async Upstream Fetch)
+// MARK: - LRU Chunk Cache (Sync State + Async Upstream Fetch)
 
-private final class MacRelayChunkStore {
-    let chunkSize: Int64 = 2 * 1024 * 1024
-    private let maxCachedChunks = 8 // 16 MB
+private final class MacResumeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if resumed { return false }
+        resumed = true
+        return true
+    }
+}
+
+private final class MacRelayChunkStore: @unchecked Sendable {
+    let chunkSize: Int64
+    private let maxCachedChunks: Int
     private let lock = NSLock()
     private var chunks: [Int64: Data] = [:]
     private var lruOrder: [Int64] = []
     private var inflight: [Int64: Task<Data, Error>] = [:]
     private var closed = false
+
+    init(chunkSize: Int64 = 4 * 1024 * 1024, maxCachedChunks: Int = 10) {
+        self.chunkSize = chunkSize
+        self.maxCachedChunks = maxCachedChunks
+    }
 
     func reset() {
         let tasksToCancel: [Task<Data, Error>] = lock.withLock {
@@ -373,18 +391,29 @@ private final class MacRelayChunkStore {
     }
 }
 
-private final class MacRelayChunkCache {
-    private let store = MacRelayChunkStore()
+private final class MacRelayChunkCache: @unchecked Sendable {
+    private let store: MacRelayChunkStore
     private let upstreamURL: URL
     private let totalSize: Int64
     private let session: URLSession
     private let counters: MacRelayCounters
+    private let prefetchAheadCount: Int
 
-    init(upstreamURL: URL, totalSize: Int64, session: URLSession, counters: MacRelayCounters) {
+    init(
+        upstreamURL: URL,
+        totalSize: Int64,
+        session: URLSession,
+        counters: MacRelayCounters,
+        chunkSize: Int64 = 4 * 1024 * 1024,
+        maxCachedChunks: Int = 10,
+        prefetchAheadCount: Int = 4
+    ) {
+        self.store = MacRelayChunkStore(chunkSize: chunkSize, maxCachedChunks: maxCachedChunks)
         self.upstreamURL = upstreamURL
         self.totalSize = totalSize
         self.session = session
         self.counters = counters
+        self.prefetchAheadCount = prefetchAheadCount
     }
 
     func stop() {
@@ -417,9 +446,9 @@ private final class MacRelayChunkCache {
     }
 
     private func schedulePrefetch(after index: Int64) {
-        guard totalSize > 0 else { return }
+        guard totalSize > 0, prefetchAheadCount > 0 else { return }
         let totalChunks = (totalSize + store.chunkSize - 1) / store.chunkSize
-        for delta in 1...3 {
+        for delta in 1...prefetchAheadCount {
             let nextIdx = index + Int64(delta)
             guard nextIdx < totalChunks else { break }
             if store.isClosedOrCached(index: nextIdx) { continue }
@@ -443,15 +472,33 @@ private final class MacRelayChunkCache {
         let sess = session
         let task = store.taskForChunk(index: index) {
             Task.detached(priority: .userInitiated) {
-                var req = URLRequest(url: upstream, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-                req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-                let (data, resp) = try await sess.data(for: req)
-                if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-                    throw NSError(domain: "MacRelayChunkCache", code: http.statusCode, userInfo: [
-                        NSLocalizedDescriptionKey: "上游视频流响应异常 HTTP \(http.statusCode)"
-                    ])
+                let backoffsNs: [UInt64] = [0, 200_000_000, 500_000_000]
+                var lastError: Error = URLError(.unknown)
+                for delayNs in backoffsNs {
+                    if Task.isCancelled { throw CancellationError() }
+                    if delayNs > 0 {
+                        try? await Task.sleep(nanoseconds: delayNs)
+                    }
+                    if Task.isCancelled { throw CancellationError() }
+                    do {
+                        var req = URLRequest(url: upstream, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                        req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                        let (data, resp) = try await sess.data(for: req)
+                        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                            throw NSError(domain: "MacRelayChunkCache", code: http.statusCode, userInfo: [
+                                NSLocalizedDescriptionKey: "上游视频流响应异常 HTTP \(http.statusCode)"
+                            ])
+                        }
+                        if !data.isEmpty {
+                            return data
+                        }
+                        throw URLError(.badServerResponse)
+                    } catch {
+                        if error is CancellationError { throw error }
+                        lastError = error
+                    }
                 }
-                return data
+                throw lastError
             }
         }
         guard let task else {
@@ -548,25 +595,17 @@ final class MacLANMediaCastRelay {
         self.listener = listener
 
         let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
-            let lock = NSLock()
-            var resumed = false
-            let finish: @Sendable (Result<UInt16, Error>) -> Void = { result in
-                lock.lock()
-                let shouldResume = !resumed
-                resumed = true
-                lock.unlock()
-                if shouldResume {
-                    cont.resume(with: result)
-                }
-            }
+            let flag = MacResumeFlag()
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if let p = listener.port?.rawValue {
-                        finish(.success(p))
+                    if let p = listener.port?.rawValue, flag.claim() {
+                        cont.resume(returning: p)
                     }
                 case .failed(let err):
-                    finish(.failure(err))
+                    if flag.claim() {
+                        cont.resume(throwing: err)
+                    }
                 default:
                     break
                 }
@@ -641,6 +680,7 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
     private let subtitlePayloads: [(ext: String, contentType: String, data: Data, track: MacSubtitleTrack)]
     private let counters: MacRelayCounters
     private let queue: DispatchQueue
+    private let pathPrefix: String
 
     private var headerBuffer = Data()
     private var streamTask: Task<Void, Never>?
@@ -655,7 +695,8 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
         chunkCache: MacRelayChunkCache?,
         subtitlePayloads: [(ext: String, contentType: String, data: Data, track: MacSubtitleTrack)],
         counters: MacRelayCounters,
-        queue: DispatchQueue
+        queue: DispatchQueue,
+        pathPrefix: String? = nil
     ) {
         self.connection = connection
         self.token = token
@@ -665,6 +706,7 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
         self.subtitlePayloads = subtitlePayloads
         self.counters = counters
         self.queue = queue
+        self.pathPrefix = pathPrefix ?? "/cast/\(token)/"
     }
 
     func start() {
@@ -775,7 +817,7 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
             return
         }
 
-        let prefix = "/cast/\(token)/"
+        let prefix = self.pathPrefix
         guard pathOnly.hasPrefix(prefix) else {
             sendSimpleResponse(code: 404, reason: "Not Found")
             return
@@ -2469,5 +2511,150 @@ struct MacCastRemoteControlView: View {
         } else {
             airplay.volume = max(0, min(100, airplay.volume + delta))
         }
+    }
+}
+
+// MARK: - Loopback Concurrent Prefetch Proxy for Local IINA Playback
+
+final class MacLocalPlaybackProxy: @unchecked Sendable {
+    static let shared = MacLocalPlaybackProxy()
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "local.openlist.macos.playback-proxy", qos: .userInitiated)
+    private let counters = MacRelayCounters()
+
+    private var listener: NWListener?
+    private var chunkCache: MacRelayChunkCache?
+    private var token: String = ""
+    private var videoExt: String = "mp4"
+    private var videoSize: Int64 = 0
+
+    private lazy var proxySession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 120
+        cfg.httpMaximumConnectionsPerHost = 8
+        return URLSession(configuration: cfg)
+    }()
+
+    private init() {}
+
+    func start(upstreamURL: URL, fileSize: Int64, fileName: String) async throws -> URL {
+        stop()
+        guard fileSize > 0 else { return upstreamURL }
+
+        let newToken = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
+        let rawExt = (fileName as NSString).pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let ext = rawExt.isEmpty ? "mp4" : rawExt
+        let upstream = loopbackURL(upstreamURL)
+
+        let cache = MacRelayChunkCache(
+            upstreamURL: upstream,
+            totalSize: fileSize,
+            session: proxySession,
+            counters: counters,
+            chunkSize: 4 * 1024 * 1024,
+            maxCachedChunks: 12, // 48 MB LRU
+            prefetchAheadCount: 4
+        )
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+
+        let newListener = try NWListener(using: params)
+
+        setState(listener: newListener, cache: cache, token: newToken, ext: ext, size: fileSize)
+        counters.reset()
+
+        let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let flag = MacResumeFlag()
+            newListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let p = newListener.port?.rawValue, flag.claim() {
+                        cont.resume(returning: p)
+                    }
+                case .failed(let err):
+                    if flag.claim() {
+                        cont.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+            newListener.newConnectionHandler = { [weak self] conn in
+                self?.handleIncoming(conn)
+            }
+            newListener.start(queue: self.queue)
+        }
+
+        cache.prewarmInitialRegions()
+        guard let url = URL(string: "http://127.0.0.1:\(boundPort)/stream/\(newToken)/video.\(ext)") else {
+            stop()
+            return upstreamURL
+        }
+        return url
+    }
+
+    func stop() {
+        let old = takeState()
+        old.listener?.cancel()
+        old.cache?.stop()
+        counters.reset()
+    }
+
+    private func setState(listener: NWListener, cache: MacRelayChunkCache, token: String, ext: String, size: Int64) {
+        lock.withLock {
+            self.listener = listener
+            self.chunkCache = cache
+            self.token = token
+            self.videoExt = ext
+            self.videoSize = size
+        }
+    }
+
+    private func takeState() -> (listener: NWListener?, cache: MacRelayChunkCache?) {
+        lock.withLock {
+            let old = (self.listener, self.chunkCache)
+            self.listener = nil
+            self.chunkCache = nil
+            self.token = ""
+            self.videoSize = 0
+            return old
+        }
+    }
+
+    private func snapshot() -> (cache: MacRelayChunkCache?, token: String, ext: String, size: Int64) {
+        lock.withLock {
+            (chunkCache, token, videoExt, videoSize)
+        }
+    }
+
+    private func loopbackURL(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              comps.host == "localhost" || comps.host == "127.0.0.1" else {
+            return url
+        }
+        comps.host = "127.0.0.1"
+        return comps.url ?? url
+    }
+
+    private func handleIncoming(_ conn: NWConnection) {
+        let snap = snapshot()
+        let handler = MacDirectTCPRelayHandler(
+            connection: conn,
+            token: snap.token,
+            videoExt: snap.ext,
+            videoSize: snap.size,
+            chunkCache: snap.cache,
+            subtitlePayloads: [],
+            counters: counters,
+            queue: queue,
+            pathPrefix: "/stream/\(snap.token)/"
+        )
+        handler.start()
     }
 }
