@@ -873,6 +873,15 @@ struct MacMediaDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
+
+                    Button {
+                        store.castVideo(at: primary.path, posterPath: metaStore.metadata(for: item.path)?.poster_path)
+                    } label: {
+                        Label(store.isPreparingCast ? "准备投屏…" : "投屏", systemImage: "tv")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.isPreparingCast)
                 } else if item.isDir {
                     Button {
                         store.playDirectoryPrimaryVideo(at: item.path)
@@ -882,6 +891,15 @@ struct MacMediaDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
+
+                    Button {
+                        store.castDirectoryPrimaryVideo(at: item.path, posterPath: metaStore.metadata(for: item.path)?.poster_path)
+                    } label: {
+                        Label(store.isPreparingCast ? "准备投屏…" : "投屏", systemImage: "tv")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.isPreparingCast)
                 }
             }
 
@@ -1064,14 +1082,32 @@ struct MacMediaDetailView: View {
             }
             .buttonStyle(.plain)
         } else {
-            Button {
-                if child.isVideo || MacMediaClassifier.isAudioFile(child.name) {
-                    store.playVideo(at: child.path)
+            HStack(spacing: 8) {
+                Button {
+                    if child.isVideo || MacMediaClassifier.isAudioFile(child.name) {
+                        store.playVideo(at: child.path)
+                    }
+                } label: {
+                    childRow(child)
                 }
-            } label: {
-                childRow(child)
+                .buttonStyle(.plain)
+
+                if child.isVideo {
+                    let poster = metaStore.metadata(for: child.path)?.poster_path ?? metaStore.metadata(for: item.path)?.poster_path
+                    Button {
+                        store.castVideo(at: child.path, posterPath: poster)
+                    } label: {
+                        Image(systemName: "tv")
+                            .font(.body)
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 36, height: 36)
+                            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("投屏此视频")
+                    .disabled(store.isPreparingCast)
+                }
             }
-            .buttonStyle(.plain)
         }
     }
 

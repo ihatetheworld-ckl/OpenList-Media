@@ -35,6 +35,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import org.json.JSONArray
 
 class PlayerActivity : AppCompatActivity(), CastPlayerController {
 
@@ -44,6 +45,7 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
         const val EXTRA_TITLE = "title"
         const val EXTRA_SUBTITLE_URI = "subtitle_uri"
         const val EXTRA_SUBTITLE_MIME = "subtitle_mime"
+        const val EXTRA_SUBTITLES_JSON = "subtitles_json"
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -61,7 +63,7 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
 
     private var currentUri: String = ""
     private var currentTitle: String = ""
-    private var currentSubtitleUri: String = ""
+    private var currentSubtitlesKey: String = ""
 
     private val hideHudRunnable = Runnable {
         if (player?.isPlaying == true) {
@@ -372,30 +374,31 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
         val title = intent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty()
         val subUri = intent?.getStringExtra(EXTRA_SUBTITLE_URI)?.trim().orEmpty()
         val subMime = intent?.getStringExtra(EXTRA_SUBTITLE_MIME)?.trim().orEmpty()
+        val subtitlesJson = intent?.getStringExtra(EXTRA_SUBTITLES_JSON)?.trim().orEmpty()
         if (uri.isEmpty()) return
 
         currentTitle = title.ifEmpty { "OpenList 原画投屏" }
         titleText.text = currentTitle
 
-        if (uri != currentUri || subUri != currentSubtitleUri) {
+        val subtitleConfigs = buildSubtitleConfigurations(subtitlesJson, subUri, subMime)
+        val subtitlesKey = if (subtitlesJson.isNotEmpty()) subtitlesJson else subUri
+
+        if (uri != currentUri || subtitlesKey != currentSubtitlesKey) {
             currentUri = uri
-            currentSubtitleUri = subUri
+            currentSubtitlesKey = subtitlesKey
             CastPlaybackState.lastError = null
             CastPlaybackState.transportState = "TRANSITIONING"
-            badgeText.text = if (subUri.isNotEmpty()) "正在缓冲原画视频流（含同步外挂字幕）…" else "正在缓冲原画视频流…"
+            badgeText.text = if (subtitleConfigs.isNotEmpty()) {
+                "正在缓冲原画视频流（含 ${subtitleConfigs.size} 条同步外挂字幕）…"
+            } else {
+                "正在缓冲原画视频流…"
+            }
             centerSpinner.visibility = View.VISIBLE
             showHud()
 
             val itemBuilder = MediaItem.Builder().setUri(uri)
-            if (subUri.isNotEmpty()) {
-                val effectiveMime = subMime.ifEmpty { "application/x-subrip" }
-                val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUri))
-                    .setMimeType(effectiveMime)
-                    .setLanguage("zh")
-                    .setLabel("外挂字幕 (已同步)")
-                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                    .build()
-                itemBuilder.setSubtitleConfigurations(listOf(subCfg))
+            if (subtitleConfigs.isNotEmpty()) {
+                itemBuilder.setSubtitleConfigurations(subtitleConfigs)
             }
 
             val exo = player ?: return
@@ -405,6 +408,48 @@ class PlayerActivity : AppCompatActivity(), CastPlayerController {
         } else {
             player?.play()
         }
+    }
+
+    private fun buildSubtitleConfigurations(
+        subtitlesJson: String,
+        fallbackUri: String,
+        fallbackMime: String,
+    ): List<MediaItem.SubtitleConfiguration> {
+        val configs = ArrayList<MediaItem.SubtitleConfiguration>()
+        if (subtitlesJson.startsWith("[")) {
+            try {
+                val arr = JSONArray(subtitlesJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val url = obj.optString("url", "").trim()
+                    if (url.isEmpty()) continue
+                    val label = obj.optString("label", "").trim().ifEmpty { "外挂字幕 #${configs.size + 1}" }
+                    val lang = obj.optString("lang", "").trim().ifEmpty { "zh" }
+                    val mime = obj.optString("mime", "").trim().ifEmpty { "application/x-subrip" }
+                    val builder = MediaItem.SubtitleConfiguration.Builder(Uri.parse(url))
+                        .setMimeType(mime)
+                        .setLanguage(lang)
+                        .setLabel(label)
+                    if (configs.isEmpty()) {
+                        builder.setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                    }
+                    configs.add(builder.build())
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to parse subtitles JSON: ${t.message}")
+            }
+        }
+        if (configs.isEmpty() && fallbackUri.isNotEmpty()) {
+            val effectiveMime = fallbackMime.ifEmpty { "application/x-subrip" }
+            val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(fallbackUri))
+                .setMimeType(effectiveMime)
+                .setLanguage("zh")
+                .setLabel("外挂字幕 (已同步)")
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+            configs.add(subCfg)
+        }
+        return configs
     }
 
     private fun updateCodecBadge(tracks: Tracks) {

@@ -336,13 +336,16 @@ class CastReceiverService : Service() {
                     ?: extractXmlTag(unescapedMeta, "subtitleURL")
                 val subUri = rawSubUri?.let { unescapeXml(it) }?.trim().orEmpty()
                 val subMime = inferSubtitleMimeType(subUri)
+                val rawSubtitlesJson = extractXmlTag(unescapedMeta, "subtitles")?.let { unescapeXml(it) }?.trim().orEmpty()
+                val parsedSubtitles = parseExternalSubtitles(rawSubtitlesJson, subUri, subMime)
 
                 CastPlaybackState.resetPlayback()
                 CastPlaybackState.currentUri = uri
                 CastPlaybackState.currentTitle = if (!parsedTitle.isNullOrEmpty()) parsedTitle else "OpenList 原画投屏"
-                CastPlaybackState.currentSubtitleUri = subUri
-                CastPlaybackState.currentSubtitleMime = subMime
-                Log.i(TAG, "SetAVTransportURI: uri=$uri sub=$subUri title=${CastPlaybackState.currentTitle}")
+                CastPlaybackState.externalSubtitles = parsedSubtitles
+                CastPlaybackState.currentSubtitleUri = parsedSubtitles.firstOrNull()?.url ?: subUri
+                CastPlaybackState.currentSubtitleMime = parsedSubtitles.firstOrNull()?.mime ?: subMime
+                Log.i(TAG, "SetAVTransportURI: uri=$uri subs=${parsedSubtitles.size} title=${CastPlaybackState.currentTitle}")
                 soapEnvelope(serviceType, action, "")
             }
 
@@ -359,7 +362,8 @@ class CastReceiverService : Service() {
                                 uri,
                                 CastPlaybackState.currentTitle,
                                 CastPlaybackState.currentSubtitleUri,
-                                CastPlaybackState.currentSubtitleMime
+                                CastPlaybackState.currentSubtitleMime,
+                                serializeExternalSubtitles(CastPlaybackState.externalSubtitles)
                             )
                         }
                     }
@@ -545,7 +549,64 @@ class CastReceiverService : Service() {
         }
     }
 
-    private fun launchPlayerActivity(uri: String, title: String, subtitleUri: String, subtitleMime: String) {
+    private fun parseExternalSubtitles(
+        jsonRaw: String,
+        fallbackUri: String,
+        fallbackMime: String,
+    ): List<ExternalSubtitleSpec> {
+        val result = ArrayList<ExternalSubtitleSpec>()
+        val seenUrls = HashSet<String>()
+        if (jsonRaw.startsWith("[")) {
+            try {
+                val arr = JSONArray(jsonRaw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val url = obj.optString("url", "").trim()
+                    if (url.isEmpty() || !seenUrls.add(url)) continue
+                    val label = obj.optString("label", "").trim().ifEmpty { "外挂字幕 #${result.size + 1}" }
+                    val lang = obj.optString("lang", "").trim().ifEmpty { "zh" }
+                    val mime = obj.optString("mime", "").trim().ifEmpty { inferSubtitleMimeType(url) }
+                    result.add(ExternalSubtitleSpec(url = url, label = label, lang = lang, mime = mime))
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to parse openlist:subtitles JSON: ${t.message}")
+            }
+        }
+        if (fallbackUri.isNotEmpty() && seenUrls.add(fallbackUri)) {
+            result.add(
+                ExternalSubtitleSpec(
+                    url = fallbackUri,
+                    label = if (result.isEmpty()) "外挂字幕 (已同步)" else "外挂字幕 #${result.size + 1}",
+                    lang = "zh",
+                    mime = fallbackMime.ifEmpty { inferSubtitleMimeType(fallbackUri) }
+                )
+            )
+        }
+        return result
+    }
+
+    private fun serializeExternalSubtitles(list: List<ExternalSubtitleSpec>): String {
+        if (list.isEmpty()) return ""
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(
+                JSONObject()
+                    .put("url", item.url)
+                    .put("label", item.label)
+                    .put("lang", item.lang)
+                    .put("mime", item.mime)
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun launchPlayerActivity(
+        uri: String,
+        title: String,
+        subtitleUri: String,
+        subtitleMime: String,
+        subtitlesJson: String,
+    ) {
         val intent = Intent(this, PlayerActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -556,6 +617,7 @@ class CastReceiverService : Service() {
             putExtra(PlayerActivity.EXTRA_TITLE, title)
             putExtra(PlayerActivity.EXTRA_SUBTITLE_URI, subtitleUri)
             putExtra(PlayerActivity.EXTRA_SUBTITLE_MIME, subtitleMime)
+            putExtra(PlayerActivity.EXTRA_SUBTITLES_JSON, subtitlesJson)
         }
         startActivity(intent)
     }

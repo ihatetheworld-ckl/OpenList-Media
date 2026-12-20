@@ -257,13 +257,14 @@ final class MediaLibraryStore: ObservableObject {
         let client = try await OpenListClient.connect(session, password: password)
         let details = try await client.file(at: path)
         let videoURL = authorizedURL ?? client.originalURL(for: path, details: details)
-        let subtitleURL = try? await client.subtitle(for: details, at: path)
+        let subtitles = (try? await client.allSubtitles(for: details, at: path)) ?? []
         let resumePos = CloudSyncManager.shared.savedProgress(for: path)?.position ?? 0
         return PlaybackItem(
             videoPath: path,
             title: details.name,
             videoURL: videoURL,
-            subtitleURL: subtitleURL,
+            subtitleURL: subtitles.first?.localURL,
+            subtitles: subtitles,
             fileSize: details.size,
             initialPosition: resumePos
         )

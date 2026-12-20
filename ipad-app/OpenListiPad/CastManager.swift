@@ -91,19 +91,101 @@ enum CastNetworkUtils {
 
     static func normalizedUTF8SubtitleData(from fileURL: URL) -> Data? {
         guard let raw = try? Data(contentsOf: fileURL), !raw.isEmpty else { return nil }
-        if let utf8 = String(data: raw, encoding: .utf8) {
-            return utf8.data(using: .utf8)
+        var text = decodeSubtitleText(raw)
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
         }
-        if let utf16 = String(data: raw, encoding: .utf16) {
-            return utf16.data(using: .utf8)
+        text = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        if fileURL.pathExtension.lowercased() == "srt",
+           let regex = try? NSRegularExpression(pattern: #"(\d{2}:\d{2}:\d{2})\.(\d{3})"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1,$2")
         }
-        let gbEncoding = CFStringConvertEncodingToNSStringEncoding(
-            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        return Data(text.utf8)
+    }
+
+    private static func decodeSubtitleText(_ data: Data) -> String {
+        let bytes = [UInt8](data)
+        if bytes.count >= 4 {
+            if bytes[0] == 0xFF, bytes[1] == 0xFE, bytes[2] == 0x00, bytes[3] == 0x00,
+               let s = String(data: Data(bytes.dropFirst(4)), encoding: .utf32LittleEndian) {
+                return s
+            }
+            if bytes[0] == 0x00, bytes[1] == 0x00, bytes[2] == 0xFE, bytes[3] == 0xFF,
+               let s = String(data: Data(bytes.dropFirst(4)), encoding: .utf32BigEndian) {
+                return s
+            }
+        }
+        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF,
+           let s = String(data: Data(bytes.dropFirst(3)), encoding: .utf8) {
+            return s
+        }
+        if bytes.count >= 2 {
+            if bytes[0] == 0xFF, bytes[1] == 0xFE,
+               let s = String(data: Data(bytes.dropFirst(2)), encoding: .utf16LittleEndian) {
+                return s
+            }
+            if bytes[0] == 0xFE, bytes[1] == 0xFF,
+               let s = String(data: Data(bytes.dropFirst(2)), encoding: .utf16BigEndian) {
+                return s
+            }
+        }
+        let sampleLen = min(bytes.count, 512)
+        if sampleLen >= 16 {
+            var evenNulls = 0
+            var oddNulls = 0
+            for idx in 0..<sampleLen where bytes[idx] == 0 {
+                if idx % 2 == 0 { evenNulls += 1 } else { oddNulls += 1 }
+            }
+            if oddNulls > sampleLen / 8 && evenNulls < sampleLen / 16,
+               let s = String(data: data, encoding: .utf16LittleEndian) {
+                return s
+            }
+            if evenNulls > sampleLen / 8 && oddNulls < sampleLen / 16,
+               let s = String(data: data, encoding: .utf16BigEndian) {
+                return s
+            }
+        }
+        if let utf8 = String(data: data, encoding: .utf8), !utf8.contains("\u{FFFD}") {
+            return utf8
+        }
+        let candidateCFEncodings: [CFStringEncodings] = [
+            .GB_18030_2000,
+            .big5_HKSCS_1999,
+            .big5,
+            .shiftJIS,
+            .EUC_JP,
+            .EUC_KR,
+        ]
+        var suggested: [NSNumber] = candidateCFEncodings.map {
+            NSNumber(value: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding($0.rawValue)))
+        }
+        suggested.append(NSNumber(value: String.Encoding.windowsCP1252.rawValue))
+        suggested.append(NSNumber(value: String.Encoding.isoLatin1.rawValue))
+
+        var converted: NSString?
+        var lossy: ObjCBool = false
+        let detected = NSString.stringEncoding(
+            for: data,
+            encodingOptions: [
+                .suggestedEncodingsKey: suggested,
+                .allowLossyKey: false,
+            ],
+            convertedString: &converted,
+            usedLossyConversion: &lossy
         )
-        if let gb = String(data: raw, encoding: String.Encoding(rawValue: gbEncoding)) {
-            return gb.data(using: .utf8)
+        if detected != 0, let str = converted as String? {
+            return str
         }
-        return raw
+        for num in suggested {
+            if let str = String(data: data, encoding: String.Encoding(rawValue: num.uintValue)) {
+                return str
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func formatTime(_ seconds: Double) -> String {
@@ -442,6 +524,14 @@ private actor RelayChunkCache {
     }
 }
 
+private struct RelaySubtitleEntry {
+    let data: Data
+    let ext: String
+    let mime: String
+    let label: String
+    let lang: String
+}
+
 private struct RelayTarget {
     let item: PlaybackItem
     let upstreamPath: String
@@ -449,9 +539,7 @@ private struct RelayTarget {
     let extensionHint: String
     let externalRedirectURL: URL?
     let chunkCache: RelayChunkCache?
-    let subtitleData: Data?
-    let subtitleExt: String?
-    let subtitleMime: String?
+    let subtitles: [RelaySubtitleEntry]
 }
 
 private final class UpstreamProbeDelegate: NSObject, URLSessionTaskDelegate {
@@ -489,11 +577,20 @@ final class LANMediaCastRelay {
     private var activeHandlers: [UUID: DirectTCPRelayHandler] = [:]
     private let counters = RelayCounters()
 
+    struct RelayedSubtitlePayload: Hashable {
+        let url: URL
+        let ext: String
+        let mime: String
+        let label: String
+        let lang: String
+    }
+
     private(set) var boundPort: UInt16?
     private(set) var hostIP: String?
     private(set) var activeToken: String = ""
     private(set) var subtitleRelayURL: URL?
     private(set) var subtitleExt: String?
+    private(set) var relayedSubtitles: [RelayedSubtitlePayload] = []
     private var currentTarget: RelayTarget?
 
     var relayBaseURL: String? {
@@ -530,18 +627,37 @@ final class LANMediaCastRelay {
             }
         }
 
-        var loadedSubData: Data?
-        var loadedSubExt: String?
-        var loadedSubMime: String?
-        if let subURL = item.subtitleURL,
-           let normalizedSub = CastNetworkUtils.normalizedUTF8SubtitleData(from: subURL) {
+        var loadedSubs: [RelaySubtitleEntry] = []
+        if !item.subtitles.isEmpty {
+            for track in item.subtitles {
+                guard let normalized = CastNetworkUtils.normalizedUTF8SubtitleData(from: track.localURL) else { continue }
+                let cleanExt = track.fileExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+                let ext = cleanExt.isEmpty ? "srt" : cleanExt
+                loadedSubs.append(
+                    RelaySubtitleEntry(
+                        data: normalized,
+                        ext: ext,
+                        mime: CastNetworkUtils.subtitleMimeType(for: ext),
+                        label: track.label,
+                        lang: track.lang
+                    )
+                )
+            }
+        } else if let subURL = item.subtitleURL,
+                  let normalizedSub = CastNetworkUtils.normalizedUTF8SubtitleData(from: subURL) {
             let rawSubExt = subURL.pathExtension.lowercased().filter {
                 $0.isASCII && ($0.isLetter || $0.isNumber)
             }
             let cleanSubExt = rawSubExt.isEmpty ? "srt" : rawSubExt
-            loadedSubData = normalizedSub
-            loadedSubExt = cleanSubExt
-            loadedSubMime = CastNetworkUtils.subtitleMimeType(for: cleanSubExt)
+            loadedSubs.append(
+                RelaySubtitleEntry(
+                    data: normalizedSub,
+                    ext: cleanSubExt,
+                    mime: CastNetworkUtils.subtitleMimeType(for: cleanSubExt),
+                    label: "外挂字幕 (.\(cleanSubExt))",
+                    lang: "zh"
+                )
+            )
         }
 
         let target = RelayTarget(
@@ -551,9 +667,7 @@ final class LANMediaCastRelay {
             extensionHint: ext,
             externalRedirectURL: probe.externalRedirectURL,
             chunkCache: newCache,
-            subtitleData: loadedSubData,
-            subtitleExt: loadedSubExt,
-            subtitleMime: loadedSubMime
+            subtitles: loadedSubs
         )
 
         let previousCacheToInvalidate: RelayChunkCache? = stateLock.withLock {
@@ -563,12 +677,13 @@ final class LANMediaCastRelay {
 
         if let listener, let port = boundPort, hostIP == wifiIP, listener.state == .ready {
             let newToken = Self.generateToken()
-            let subURL = loadedSubExt.flatMap { URL(string: "http://\(wifiIP):\(port)/cast/\(newToken)/subtitle.\($0)") }
+            let payloads = buildRelayedSubtitles(ip: wifiIP, port: port, token: newToken, entries: loadedSubs)
             stateLock.withLock {
                 currentTarget = target
                 activeToken = newToken
-                subtitleExt = loadedSubExt
-                subtitleRelayURL = subURL
+                relayedSubtitles = payloads
+                subtitleExt = payloads.first?.ext
+                subtitleRelayURL = payloads.first?.url
             }
             if let previousCacheToInvalidate {
                 Task { await previousCacheToInvalidate.invalidate() }
@@ -593,7 +708,8 @@ final class LANMediaCastRelay {
             hostIP = wifiIP
             currentTarget = target
             activeToken = newToken
-            subtitleExt = loadedSubExt
+            relayedSubtitles = []
+            subtitleExt = loadedSubs.first?.ext
             subtitleRelayURL = nil
         }
 
@@ -633,10 +749,12 @@ final class LANMediaCastRelay {
             newListener.start(queue: self.listenerQueue)
         }
 
-        let subURL = loadedSubExt.flatMap { URL(string: "http://\(wifiIP):\(actualPort)/cast/\(newToken)/subtitle.\($0)") }
+        let payloads = buildRelayedSubtitles(ip: wifiIP, port: actualPort, token: newToken, entries: loadedSubs)
         stateLock.withLock {
             boundPort = actualPort
-            subtitleRelayURL = subURL
+            relayedSubtitles = payloads
+            subtitleExt = payloads.first?.ext
+            subtitleRelayURL = payloads.first?.url
         }
 
         if let telemetry {
@@ -657,6 +775,7 @@ final class LANMediaCastRelay {
         boundPort = nil
         currentTarget = nil
         activeToken = ""
+        relayedSubtitles = []
         subtitleRelayURL = nil
         subtitleExt = nil
         stateLock.unlock()
@@ -697,6 +816,26 @@ final class LANMediaCastRelay {
         activeHandlers[id] = handler
         stateLock.unlock()
         handler.start()
+    }
+
+    private func buildRelayedSubtitles(
+        ip: String,
+        port: UInt16,
+        token: String,
+        entries: [RelaySubtitleEntry]
+    ) -> [RelayedSubtitlePayload] {
+        entries.enumerated().compactMap { idx, entry in
+            guard let u = URL(string: "http://\(ip):\(port)/cast/\(token)/sub_\(idx).\(entry.ext)") else {
+                return nil
+            }
+            return RelayedSubtitlePayload(
+                url: u,
+                ext: entry.ext,
+                mime: entry.mime,
+                label: entry.label,
+                lang: entry.lang
+            )
+        }
     }
 
     private func buildRelayURL(ip: String, port: UInt16, token: String, ext: String) -> URL {
@@ -911,19 +1050,27 @@ private final class DirectTCPRelayHandler {
             return
         }
 
-        if let subExt = target.subtitleExt,
-           let subData = target.subtitleData,
-           let subMime = target.subtitleMime,
-           reqPath == "/cast/\(token)/subtitle.\(subExt)" {
+        let prefix = "/cast/\(token)/"
+        let leaf = String(reqPath.dropFirst(prefix.count))
+        var matchedSub: RelaySubtitleEntry?
+        if leaf.hasPrefix("sub_"), let dot = leaf.firstIndex(of: ".") {
+            let idxStr = String(leaf[leaf.index(leaf.startIndex, offsetBy: 4)..<dot])
+            if let idx = Int(idxStr), target.subtitles.indices.contains(idx) {
+                matchedSub = target.subtitles[idx]
+            }
+        } else if let first = target.subtitles.first, leaf == "subtitle.\(first.ext)" {
+            matchedSub = first
+        }
+        if let matchedSub {
             let header =
                 "HTTP/1.1 200 OK\r\n" +
-                "Content-Type: \(subMime); charset=utf-8\r\n" +
-                "Content-Length: \(subData.count)\r\n" +
+                "Content-Type: \(matchedSub.mime); charset=utf-8\r\n" +
+                "Content-Length: \(matchedSub.data.count)\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
                 "Connection: close\r\n\r\n"
             var packet = Data(header.utf8)
             if method == "GET" {
-                packet.append(subData)
+                packet.append(matchedSub.data)
             }
             clientConn.send(content: packet, isComplete: true, completion: .contentProcessed { [weak self] _ in
                 self?.cancel()
@@ -1947,7 +2094,8 @@ final class DLNACastController: ObservableObject {
         startAt: Double,
         fileSize: Int64 = 0,
         subtitleURL: URL? = nil,
-        subtitleExt: String? = nil
+        subtitleExt: String? = nil,
+        subtitles: [LANMediaCastRelay.RelayedSubtitlePayload] = []
     ) async throws {
         pollTask?.cancel()
         isConnecting = true
@@ -1969,13 +2117,27 @@ final class DLNACastController: ObservableObject {
         let escapedTitle = CastNetworkUtils.xmlEscape(item.title)
         let effectiveSize = fileSize > 0 ? fileSize : item.fileSize
         let sizeAttr = effectiveSize > 0 ? " size=\"\(effectiveSize)\"" : ""
-        let subtitleTag: String
-        if let subtitleURL {
-            let escapedSub = CastNetworkUtils.xmlEscape(subtitleURL.absoluteString)
-            let extAttr = (subtitleExt ?? "srt").lowercased()
-            subtitleTag = "<sec:CaptionInfoEx sec:type=\"\(extAttr)\">\(escapedSub)</sec:CaptionInfoEx><openlist:subtitleURL>\(escapedSub)</openlist:subtitleURL>"
-        } else {
-            subtitleTag = ""
+        var subtitleTag = ""
+        let effectiveFirstURL = subtitles.first?.url ?? subtitleURL
+        let effectiveFirstExt = subtitles.first?.ext ?? subtitleExt
+        if let firstSub = effectiveFirstURL {
+            let escapedSub = CastNetworkUtils.xmlEscape(firstSub.absoluteString)
+            let extAttr = (effectiveFirstExt ?? "srt").lowercased()
+            subtitleTag += "<sec:CaptionInfoEx sec:type=\"\(extAttr)\">\(escapedSub)</sec:CaptionInfoEx><openlist:subtitleURL>\(escapedSub)</openlist:subtitleURL>"
+        }
+        if !subtitles.isEmpty {
+            let jsonArr: [[String: String]] = subtitles.map {
+                [
+                    "url": $0.url.absoluteString,
+                    "label": $0.label,
+                    "lang": $0.lang,
+                    "mime": $0.mime,
+                ]
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: jsonArr),
+               let jsonText = String(data: data, encoding: .utf8) {
+                subtitleTag += "<openlist:subtitles>\(CastNetworkUtils.xmlEscape(jsonText))</openlist:subtitles>"
+            }
         }
         let didl = """
         <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/" xmlns:sec="http://www.sec.co.kr/" xmlns:openlist="urn:openlist:cast:1"><item id="0" parentID="-1" restricted="1"><dc:title>\(escapedTitle)</dc:title><upnp:class>object.item.videoItem.movie</upnp:class><res\(sizeAttr) protocolInfo="http-get:*:\(mime):DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000">\(escapedURI)</res>\(subtitleTag)</item></DIDL-Lite>
@@ -2874,7 +3036,8 @@ struct CastControlSheet: View {
                 startAt: startAt,
                 fileSize: effectiveSize,
                 subtitleURL: subtitleRelayURL,
-                subtitleExt: relay.subtitleExt
+                subtitleExt: relay.subtitleExt,
+                subtitles: relay.relayedSubtitles
             )
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {

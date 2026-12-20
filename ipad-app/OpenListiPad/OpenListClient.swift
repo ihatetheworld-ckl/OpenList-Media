@@ -40,14 +40,43 @@ struct OpenListDirectoryPage: Decodable {
     let total: Int
 }
 
+struct ExternalSubtitleTrack: Identifiable, Equatable, Hashable {
+    let id = UUID()
+    let originalName: String
+    let label: String
+    let lang: String
+    let fileExtension: String
+    let mimeType: String
+    let localURL: URL
+}
+
 struct PlaybackItem: Identifiable, Equatable {
     let id = UUID()
     let videoPath: String
     let title: String
     let videoURL: URL
     let subtitleURL: URL?
+    let subtitles: [ExternalSubtitleTrack]
     let fileSize: Int64
     let initialPosition: Double
+
+    init(
+        videoPath: String,
+        title: String,
+        videoURL: URL,
+        subtitleURL: URL?,
+        subtitles: [ExternalSubtitleTrack] = [],
+        fileSize: Int64,
+        initialPosition: Double
+    ) {
+        self.videoPath = videoPath
+        self.title = title
+        self.videoURL = videoURL
+        self.subtitleURL = subtitleURL
+        self.subtitles = subtitles
+        self.fileSize = fileSize
+        self.initialPosition = initialPosition
+    }
 }
 
 struct OpenListClient {
@@ -109,28 +138,65 @@ struct OpenListClient {
     }
 
     func subtitle(for video: OpenListFileDetails, at path: String) async throws -> URL? {
+        try await allSubtitles(for: video, at: path).first?.localURL
+    }
+
+    func allSubtitles(for video: OpenListFileDetails, at path: String) async throws -> [ExternalSubtitleTrack] {
         let fm = FileManager.default
         let directory = (path as NSString).deletingLastPathComponent
         let basename = ((video.name as NSString).deletingPathExtension).precomposedStringWithCanonicalMapping.lowercased()
-        let subtitlePriority = ["ass", "ssa", "srt", "vtt"]
+        let supportedExts: Set<String> = ["ass", "ssa", "srt", "vtt"]
 
-        func match(_ entries: [OpenListEntry], onlyVideo: Bool) -> OpenListEntry? {
-            for ext in subtitlePriority {
-                let subs = entries.filter { !$0.isDir && ($0.name as NSString).pathExtension.lowercased() == ext }
-                if subs.isEmpty { continue }
-                func stem(_ entry: OpenListEntry) -> String {
-                    (entry.name as NSString).deletingPathExtension.precomposedStringWithCanonicalMapping.lowercased()
-                }
-                if let same = subs.first(where: { stem($0) == basename }) { return same }
-                let variants = subs.filter { stem($0).hasPrefix(basename + ".") }
-                if variants.count == 1 { return variants[0] }
-                if onlyVideo && subs.count == 1 { return subs[0] }
-            }
-            return nil
+        func stem(_ entry: OpenListEntry) -> String {
+            (entry.name as NSString).deletingPathExtension.precomposedStringWithCanonicalMapping.lowercased()
         }
 
-        var choice = match(video.related ?? [], onlyVideo: false)
-        if choice == nil {
+        func score(_ entry: OpenListEntry, exactTier: Int) -> Int {
+            let lower = entry.name.lowercased()
+            let ext = (entry.name as NSString).pathExtension.lowercased()
+            var s = exactTier * 1000
+            if ["chs", "zh-cn", "zh_cn", "zh-hans", "hans", "简体", "简中", "简繁", "双语"].contains(where: { lower.contains($0) }) {
+                s += 300
+            } else if ["cht", "zh-tw", "zh-hk", "zh-hant", "hant", "繁体", "繁中"].contains(where: { lower.contains($0) }) {
+                s += 240
+            } else if ["zh", "chi", "zho", "中文", "中字"].contains(where: { lower.contains($0) }) {
+                s += 180
+            } else if lower.contains(".sc.") || lower.hasSuffix(".sc.\(ext)") {
+                s += 260
+            } else if lower.contains(".tc.") || lower.hasSuffix(".tc.\(ext)") {
+                s += 220
+            } else if lower.contains(".en.") || lower.contains("eng") {
+                s += 90
+            }
+            if ext == "ass" || ext == "ssa" { s += 40 }
+            else if ext == "srt" { s += 25 }
+            else if ext == "vtt" { s += 10 }
+            return s
+        }
+
+        func collectCandidates(_ entries: [OpenListEntry], onlyVideo: Bool) -> [OpenListEntry] {
+            let subs = entries.filter { !$0.isDir && supportedExts.contains(($0.name as NSString).pathExtension.lowercased()) }
+            var scored: [(OpenListEntry, Int)] = []
+            for sub in subs {
+                let st = stem(sub)
+                if st == basename {
+                    scored.append((sub, score(sub, exactTier: 3)))
+                } else if st.hasPrefix(basename + ".") || st.hasPrefix(basename + "_") || st.hasPrefix(basename + "-") {
+                    scored.append((sub, score(sub, exactTier: 2)))
+                } else if onlyVideo {
+                    scored.append((sub, score(sub, exactTier: 1)))
+                }
+            }
+            return scored
+                .sorted { lhs, rhs in
+                    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                    return lhs.0.name.localizedStandardCompare(rhs.0.name) == .orderedAscending
+                }
+                .map(\.0)
+        }
+
+        var chosen = collectCandidates(video.related ?? [], onlyVideo: false)
+        if chosen.isEmpty {
             let perPage = 100
             var siblings: [OpenListEntry] = []
             var page = 1
@@ -143,56 +209,199 @@ struct OpenListClient {
                 page += 1
             }
             let videos = siblings.filter { !$0.isDir && OpenListConstants.isVideo($0.name) }
-            choice = match(siblings, onlyVideo: videos.count == 1)
-        }
-        guard let choice else { return nil }
-
-        let subtitlePath = (directory == "/" ? "" : directory) + "/" + choice.name
-        let detail = try await file(at: subtitlePath)
-        let (download, response) = try await session.download(from: originalURL(for: subtitlePath, details: detail))
-        defer { try? fm.removeItem(at: download) }
-        guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
-              let bytes = try download.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              bytes > 0, (detail.size <= 0 || Int64(bytes) == detail.size) else {
-            throw OpenListError("同目录字幕下载不完整。")
+            chosen = collectCandidates(siblings, onlyVideo: videos.count == 1)
         }
 
-        let key = SHA256.hash(data: Data(subtitlePath.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-        let folder = try fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("OpenListSubtitles/\(key)", isDirectory: true)
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        let name = (choice.name as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "：")
-        let destination = folder.appendingPathComponent(name)
-        let ext = (name as NSString).pathExtension.lowercased()
-        if ext == "ass" || ext == "ssa" {
-            let rawData = try Data(contentsOf: download)
-            let normalized = Self.normalizeASSSubtitle(rawData, fallbackFont: "STHeiti")
-            try normalized.write(to: destination, options: .atomic)
-        } else if fm.fileExists(atPath: destination.path) {
-            _ = try fm.replaceItemAt(destination, withItemAt: download)
-        } else {
-            try fm.moveItem(at: download, to: destination)
+        var seenNames = Set<String>()
+        var tracks: [ExternalSubtitleTrack] = []
+        for choice in chosen where seenNames.insert(choice.name).inserted {
+            if tracks.count >= 6 { break }
+            let subtitlePath = (directory == "/" ? "" : directory) + "/" + choice.name
+            guard let detail = try? await file(at: subtitlePath),
+                  let (download, response) = try? await session.download(from: originalURL(for: subtitlePath, details: detail)) else {
+                continue
+            }
+            let rawData = (try? Data(contentsOf: download)) ?? Data()
+            try? fm.removeItem(at: download)
+            guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
+                  !rawData.isEmpty, (detail.size <= 0 || Int64(rawData.count) == detail.size) else {
+                continue
+            }
+
+            let key = SHA256.hash(data: Data(subtitlePath.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+            guard let folder = try? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                .appendingPathComponent("OpenListSubtitles/\(key)", isDirectory: true) else {
+                continue
+            }
+            try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let name = (choice.name as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "：")
+            let destination = folder.appendingPathComponent(name)
+            let ext = (name as NSString).pathExtension.lowercased()
+            let normalized = Self.normalizeSubtitleData(rawData, ext: ext, fallbackFont: "STHeiti")
+            try? normalized.write(to: destination, options: .atomic)
+
+            let meta = Self.describeSubtitleTrack(name: choice.name, videoBasename: basename, ext: ext, index: tracks.count)
+            tracks.append(
+                ExternalSubtitleTrack(
+                    originalName: choice.name,
+                    label: meta.label,
+                    lang: meta.lang,
+                    fileExtension: ext,
+                    mimeType: meta.mimeType,
+                    localURL: destination
+                )
+            )
         }
-        return destination
+        return tracks
     }
 
-    private static func normalizeASSSubtitle(_ data: Data, fallbackFont: String) -> Data {
-        let text: String
-        if let utf8 = String(data: data, encoding: .utf8) {
-            text = utf8
-        } else if let utf16 = String(data: data, encoding: .utf16) {
-            text = utf16
+    private static func describeSubtitleTrack(
+        name: String,
+        videoBasename: String,
+        ext: String,
+        index: Int
+    ) -> (label: String, lang: String, mimeType: String) {
+        let lower = name.lowercased()
+        let stem = ((name as NSString).deletingPathExtension).precomposedStringWithCanonicalMapping
+        let stemLower = stem.lowercased()
+        var suffix = ""
+        if stemLower.hasPrefix(videoBasename) {
+            suffix = String(stem.dropFirst(videoBasename.count)).trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        }
+        let lang: String
+        let friendlyTag: String
+        if ["chs", "zh-cn", "zh_cn", "zh-hans", "hans", "简体", "简中", "简繁", "双语"].contains(where: { lower.contains($0) }) || lower.contains(".sc.") {
+            lang = "zh"
+            friendlyTag = lower.contains("双语") || lower.contains("eng") ? "中英双语/简体" : "简体中文"
+        } else if ["cht", "zh-tw", "zh-hk", "zh-hant", "hant", "繁体", "繁中"].contains(where: { lower.contains($0) }) || lower.contains(".tc.") {
+            lang = "zh-Hant"
+            friendlyTag = "繁体中文"
+        } else if ["zh", "chi", "zho", "中文", "中字"].contains(where: { lower.contains($0) }) {
+            lang = "zh"
+            friendlyTag = "中文字幕"
+        } else if lower.contains("jpn") || lower.contains("ja.") || lower.contains("日语") {
+            lang = "ja"
+            friendlyTag = "日语字幕"
+        } else if lower.contains("eng") || lower.contains(".en.") || lower.contains("英文") {
+            lang = "en"
+            friendlyTag = "英文字幕"
+        } else if !suffix.isEmpty {
+            lang = "zh"
+            friendlyTag = suffix
         } else {
-            let gbEncoding = CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-            )
-            if let gb = String(data: data, encoding: String.Encoding(rawValue: gbEncoding)) {
-                text = gb
-            } else {
-                return data
+            lang = "zh"
+            friendlyTag = "外挂字幕 #\(index + 1)"
+        }
+        let mime: String
+        switch ext {
+        case "ass", "ssa": mime = "text/x-ssa"
+        case "vtt": mime = "text/vtt"
+        default: mime = "application/x-subrip"
+        }
+        return ("\(friendlyTag) (.\(ext))", lang, mime)
+    }
+
+    private static func decodeSubtitleString(_ data: Data) -> String {
+        let bytes = [UInt8](data)
+        if bytes.count >= 4 {
+            if bytes[0] == 0xFF, bytes[1] == 0xFE, bytes[2] == 0x00, bytes[3] == 0x00,
+               let s = String(data: Data(bytes.dropFirst(4)), encoding: .utf32LittleEndian) {
+                return s
+            }
+            if bytes[0] == 0x00, bytes[1] == 0x00, bytes[2] == 0xFE, bytes[3] == 0xFF,
+               let s = String(data: Data(bytes.dropFirst(4)), encoding: .utf32BigEndian) {
+                return s
             }
         }
+        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF,
+           let s = String(data: Data(bytes.dropFirst(3)), encoding: .utf8) {
+            return s
+        }
+        if bytes.count >= 2 {
+            if bytes[0] == 0xFF, bytes[1] == 0xFE,
+               let s = String(data: Data(bytes.dropFirst(2)), encoding: .utf16LittleEndian) {
+                return s
+            }
+            if bytes[0] == 0xFE, bytes[1] == 0xFF,
+               let s = String(data: Data(bytes.dropFirst(2)), encoding: .utf16BigEndian) {
+                return s
+            }
+        }
+        let sampleLen = min(bytes.count, 512)
+        if sampleLen >= 16 {
+            var evenNulls = 0
+            var oddNulls = 0
+            for idx in 0..<sampleLen where bytes[idx] == 0 {
+                if idx % 2 == 0 { evenNulls += 1 } else { oddNulls += 1 }
+            }
+            if oddNulls > sampleLen / 8 && evenNulls < sampleLen / 16,
+               let s = String(data: data, encoding: .utf16LittleEndian) {
+                return s
+            }
+            if evenNulls > sampleLen / 8 && oddNulls < sampleLen / 16,
+               let s = String(data: data, encoding: .utf16BigEndian) {
+                return s
+            }
+        }
+        if let utf8 = String(data: data, encoding: .utf8), !utf8.contains("\u{FFFD}") {
+            return utf8
+        }
+        let candidateCFEncodings: [CFStringEncodings] = [
+            .GB_18030_2000,
+            .big5_HKSCS_1999,
+            .big5,
+            .shiftJIS,
+            .EUC_JP,
+            .EUC_KR,
+        ]
+        var suggested: [NSNumber] = candidateCFEncodings.map {
+            NSNumber(value: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding($0.rawValue)))
+        }
+        suggested.append(NSNumber(value: String.Encoding.windowsCP1252.rawValue))
+        suggested.append(NSNumber(value: String.Encoding.isoLatin1.rawValue))
 
+        var converted: NSString?
+        var lossy: ObjCBool = false
+        let detected = NSString.stringEncoding(
+            for: data,
+            encodingOptions: [
+                .suggestedEncodingsKey: suggested,
+                .allowLossyKey: false,
+            ],
+            convertedString: &converted,
+            usedLossyConversion: &lossy
+        )
+        if detected != 0, let str = converted as String? {
+            return str
+        }
+        for num in suggested {
+            if let str = String(data: data, encoding: String.Encoding(rawValue: num.uintValue)) {
+                return str
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func normalizeSubtitleData(_ data: Data, ext: String, fallbackFont: String) -> Data {
+        var text = decodeSubtitleString(data)
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
+        }
+        text = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        if ext == "ass" || ext == "ssa" {
+            return normalizeASSSubtitleText(text, fallbackFont: fallbackFont)
+        }
+        if ext == "srt", let regex = try? NSRegularExpression(pattern: #"(\d{2}:\d{2}:\d{2})\.(\d{3})"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1,$2")
+        }
+        return Data(text.utf8)
+    }
+
+    private static func normalizeASSSubtitleText(_ text: String, fallbackFont: String) -> Data {
         // Rewrite unavailable desktop/Windows font names in [V4+ Styles] and inline \fn overrides
         // to the bundled CJK font while preserving all sizes, colors, borders, italics, and positions.
         var inStyles = false

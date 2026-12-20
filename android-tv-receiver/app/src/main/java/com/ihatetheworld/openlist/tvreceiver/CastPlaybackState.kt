@@ -2,6 +2,13 @@ package com.ihatetheworld.openlist.tvreceiver
 
 import java.util.Locale
 
+data class ExternalSubtitleSpec(
+    val url: String,
+    val label: String,
+    val lang: String,
+    val mime: String,
+)
+
 data class RemoteTrackInfo(
     val index: Int,
     val label: String,
@@ -21,6 +28,7 @@ object CastPlaybackState {
     @Volatile var currentTitle: String = "OpenList 投屏"
     @Volatile var currentSubtitleUri: String = ""
     @Volatile var currentSubtitleMime: String = ""
+    @Volatile var externalSubtitles: List<ExternalSubtitleSpec> = emptyList()
     @Volatile var transportState: String = "STOPPED"
     @Volatile var positionMs: Long = 0L
     @Volatile var durationMs: Long = 0L
@@ -46,6 +54,7 @@ object CastPlaybackState {
     fun resetPlayback() {
         currentSubtitleUri = ""
         currentSubtitleMime = ""
+        externalSubtitles = emptyList()
         transportState = "STOPPED"
         positionMs = 0L
         durationMs = 0L

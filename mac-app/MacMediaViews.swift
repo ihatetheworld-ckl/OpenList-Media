@@ -81,6 +81,9 @@ final class MacMediaLibraryStore: ObservableObject {
     @Published var storages: [MacManagedStorage] = []
     @Published var isLoadingStorages = false
     @Published var isPreparingPlayback = false
+    @Published var isPreparingCast = false
+    @Published var activeCastItem: MacCastItem?
+    @Published var activeCastPosterPath: String?
     @Published var alertMessage: String?
 
     private var directoryCache: [String: [MacMediaItem]] = [:]
@@ -252,6 +255,36 @@ final class MacMediaLibraryStore: ObservableObject {
                     playVideo(at: biggest.path)
                 } else {
                     alertMessage = "该目录下暂未找到可播放视频文件。"
+                }
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func castVideo(at path: String, posterPath: String? = nil, authorizedURL: URL? = nil) {
+        guard !isPreparingCast else { return }
+        isPreparingCast = true
+        Task {
+            defer { isPreparingCast = false }
+            do {
+                let item = try await MacBackendController.shared.resolveCastItem(at: path, authorizedURL: authorizedURL)
+                activeCastPosterPath = posterPath
+                activeCastItem = item
+            } catch {
+                alertMessage = "准备投屏失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func castDirectoryPrimaryVideo(at dirPath: String, posterPath: String? = nil) {
+        Task {
+            do {
+                let entries = try await listDirectory(path: dirPath, forceRefresh: false)
+                if let biggest = entries.filter(\.isVideo).max(by: { $0.size < $1.size }) {
+                    castVideo(at: biggest.path, posterPath: posterPath)
+                } else {
+                    alertMessage = "该目录下暂未找到可投屏视频文件。"
                 }
             } catch {
                 alertMessage = error.localizedDescription
@@ -544,6 +577,9 @@ struct MacMainMediaRootView: View {
             Task {
                 await sync.syncIfSignedIn()
             }
+        }
+        .sheet(item: $store.activeCastItem) { castItem in
+            MacCastControlSheet(item: castItem, posterRelativePath: store.activeCastPosterPath)
         }
         .alert("提示", isPresented: Binding(
             get: { store.alertMessage != nil },

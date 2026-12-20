@@ -3,6 +3,26 @@ import CryptoKit
 import Foundation
 import SwiftUI
 
+struct MacSubtitleTrack: Identifiable, Equatable, Hashable {
+    let id = UUID()
+    let originalName: String
+    let label: String
+    let lang: String
+    let fileExtension: String
+    let mimeType: String
+    let localURL: URL
+}
+
+struct MacCastItem: Identifiable, Equatable {
+    let id = UUID()
+    let videoPath: String
+    let title: String
+    let videoURL: URL
+    let subtitles: [MacSubtitleTrack]
+    let fileSize: Int64
+    let initialPosition: Double
+}
+
 private let origin = URL(string: "http://127.0.0.1:5244")!
 private let playbackScheme = "openlist-local"
 private let playableExtensions: Set<String> = [
@@ -99,22 +119,64 @@ private struct OpenListClient {
     }
 
     func subtitle(for video: FileDetails, at path: String) async throws -> URL? {
+        try await allSubtitles(for: video, at: path).first?.localURL
+    }
+
+    func allSubtitles(for video: FileDetails, at path: String) async throws -> [MacSubtitleTrack] {
+        let supportedExts: Set<String> = ["ass", "ssa", "srt", "vtt"]
         let directory = (path as NSString).deletingLastPathComponent
         let basename = ((video.name as NSString).deletingPathExtension).precomposedStringWithCanonicalMapping.lowercased()
 
-        func match(_ entries: [Entry], onlyVideo: Bool) -> Entry? {
-            let subs = entries.filter { !$0.isDir && ($0.name as NSString).pathExtension.lowercased() == "ass" }
-            func stem(_ entry: Entry) -> String {
-                (entry.name as NSString).deletingPathExtension.precomposedStringWithCanonicalMapping.lowercased()
-            }
-            if let same = subs.first(where: { stem($0) == basename }) { return same }
-            let variants = subs.filter { stem($0).hasPrefix(basename + ".") }
-            if variants.count == 1 { return variants[0] }
-            return onlyVideo && subs.count == 1 ? subs[0] : nil
+        func stem(_ entry: Entry) -> String {
+            (entry.name as NSString).deletingPathExtension.precomposedStringWithCanonicalMapping.lowercased()
         }
 
-        var choice = match(video.related ?? [], onlyVideo: false)
-        if choice == nil {
+        func score(_ entry: Entry, exactTier: Int) -> Int {
+            let lower = entry.name.lowercased()
+            let ext = (entry.name as NSString).pathExtension.lowercased()
+            var s = exactTier * 1000
+            if ["chs", "zh-cn", "zh_cn", "zh-hans", "hans", "简体", "简中", "简繁", "双语"].contains(where: { lower.contains($0) }) {
+                s += 300
+            } else if ["cht", "zh-tw", "zh-hk", "zh-hant", "hant", "繁体", "繁中"].contains(where: { lower.contains($0) }) {
+                s += 240
+            } else if ["zh", "chi", "zho", "中文", "中字"].contains(where: { lower.contains($0) }) {
+                s += 180
+            } else if lower.contains(".sc.") || lower.hasSuffix(".sc.\(ext)") {
+                s += 260
+            } else if lower.contains(".tc.") || lower.hasSuffix(".tc.\(ext)") {
+                s += 220
+            } else if lower.contains(".en.") || lower.contains("eng") {
+                s += 90
+            }
+            if ext == "ass" || ext == "ssa" { s += 40 }
+            else if ext == "srt" { s += 25 }
+            else if ext == "vtt" { s += 10 }
+            return s
+        }
+
+        func collectCandidates(_ entries: [Entry], onlyVideo: Bool) -> [Entry] {
+            let subs = entries.filter { !$0.isDir && supportedExts.contains(($0.name as NSString).pathExtension.lowercased()) }
+            var scored: [(Entry, Int)] = []
+            for sub in subs {
+                let st = stem(sub)
+                if st == basename {
+                    scored.append((sub, score(sub, exactTier: 3)))
+                } else if st.hasPrefix(basename + ".") || st.hasPrefix(basename + "_") || st.hasPrefix(basename + "-") {
+                    scored.append((sub, score(sub, exactTier: 2)))
+                } else if onlyVideo {
+                    scored.append((sub, score(sub, exactTier: 1)))
+                }
+            }
+            return scored
+                .sorted { lhs, rhs in
+                    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                    return lhs.0.name.localizedStandardCompare(rhs.0.name) == .orderedAscending
+                }
+                .map(\.0)
+        }
+
+        var chosen = collectCandidates(video.related ?? [], onlyVideo: false)
+        if chosen.isEmpty {
             let perPage = 100
             var siblings: [Entry] = []
             var page = 1
@@ -127,31 +189,97 @@ private struct OpenListClient {
                 page += 1
             }
             let videos = siblings.filter { !$0.isDir && MacBackendController.isVideo($0.name) }
-            choice = match(siblings, onlyVideo: videos.count == 1)
+            chosen = collectCandidates(siblings, onlyVideo: videos.count == 1)
         }
-        guard let choice else { return nil }
-        let subtitlePath = (directory == "/" ? "" : directory) + "/" + choice.name
-        let detail = try await file(at: subtitlePath)
-        let (download, response) = try await session.download(from: originalURL(for: subtitlePath, details: detail))
-        defer { try? fm.removeItem(at: download) }
-        guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
-              let bytes = try download.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              bytes > 0, Int64(bytes) == detail.size else {
-            throw OpenListError("同目录 ASS 字幕下载不完整。")
+
+        var seenNames = Set<String>()
+        var tracks: [MacSubtitleTrack] = []
+        for choice in chosen where seenNames.insert(choice.name).inserted {
+            if tracks.count >= 6 { break }
+            let subtitlePath = (directory == "/" ? "" : directory) + "/" + choice.name
+            guard let detail = try? await file(at: subtitlePath) else { continue }
+            guard let (download, response) = try? await session.download(from: originalURL(for: subtitlePath, details: detail)) else {
+                continue
+            }
+            let rawData = (try? Data(contentsOf: download)) ?? Data()
+            try? fm.removeItem(at: download)
+            guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
+                  !rawData.isEmpty, Int64(rawData.count) == detail.size else {
+                continue
+            }
+
+            let ext = (choice.name as NSString).pathExtension.lowercased()
+            let normalizedData = MacSubtitleNormalizer.normalize(data: rawData, fileExtension: ext)
+            let key = SHA256.hash(data: Data(subtitlePath.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+            guard let cacheRoot = try? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true) else {
+                continue
+            }
+            let folder = cacheRoot.appendingPathComponent("local.openlist.macos/Subtitles/\(key)", isDirectory: true)
+            try? fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let safeName = (choice.name as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "：")
+            let destination = folder.appendingPathComponent(safeName)
+            try? normalizedData.write(to: destination, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+
+            let meta = Self.describeSubtitleTrack(name: choice.name, videoBasename: basename, ext: ext, index: tracks.count)
+            tracks.append(
+                MacSubtitleTrack(
+                    originalName: choice.name,
+                    label: meta.label,
+                    lang: meta.lang,
+                    fileExtension: ext,
+                    mimeType: meta.mimeType,
+                    localURL: destination
+                )
+            )
         }
-        let key = SHA256.hash(data: Data(subtitlePath.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-        let folder = try fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("local.openlist.macos/Subtitles/\(key)", isDirectory: true)
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let name = (choice.name as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "：")
-        let destination = folder.appendingPathComponent(name)
-        if fm.fileExists(atPath: destination.path) {
-            _ = try fm.replaceItemAt(destination, withItemAt: download)
+        return tracks
+    }
+
+    private static func describeSubtitleTrack(
+        name: String,
+        videoBasename: String,
+        ext: String,
+        index: Int
+    ) -> (label: String, lang: String, mimeType: String) {
+        let lower = name.lowercased()
+        let stem = ((name as NSString).deletingPathExtension).precomposedStringWithCanonicalMapping
+        let stemLower = stem.lowercased()
+        var suffix = ""
+        if stemLower.hasPrefix(videoBasename) {
+            suffix = String(stem.dropFirst(videoBasename.count)).trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        }
+        let lang: String
+        let friendlyTag: String
+        if ["chs", "zh-cn", "zh_cn", "zh-hans", "hans", "简体", "简中", "简繁", "双语"].contains(where: { lower.contains($0) }) || lower.contains(".sc.") {
+            lang = "zh"
+            friendlyTag = lower.contains("双语") || lower.contains("eng") ? "中英双语/简体" : "简体中文"
+        } else if ["cht", "zh-tw", "zh-hk", "zh-hant", "hant", "繁体", "繁中"].contains(where: { lower.contains($0) }) || lower.contains(".tc.") {
+            lang = "zh-Hant"
+            friendlyTag = "繁体中文"
+        } else if ["zh", "chi", "zho", "中文", "中字"].contains(where: { lower.contains($0) }) {
+            lang = "zh"
+            friendlyTag = "中文字幕"
+        } else if lower.contains("jpn") || lower.contains("ja.") || lower.contains("日语") {
+            lang = "ja"
+            friendlyTag = "日语字幕"
+        } else if lower.contains("eng") || lower.contains(".en.") || lower.contains("英文") {
+            lang = "en"
+            friendlyTag = "英文字幕"
+        } else if !suffix.isEmpty {
+            lang = "zh"
+            friendlyTag = suffix
         } else {
-            try fm.moveItem(at: download, to: destination)
+            lang = "zh"
+            friendlyTag = "外挂字幕 #\(index + 1)"
         }
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-        return destination
+        let mime: String
+        switch ext {
+        case "ass", "ssa": mime = "text/x-ssa"
+        case "vtt": mime = "text/vtt"
+        default: mime = "application/x-subrip"
+        }
+        return ("\(friendlyTag) (.\(ext))", lang, mime)
     }
 }
 
@@ -162,7 +290,7 @@ final class MacBackendController: ObservableObject {
     @Published private(set) var isReady = false
     @Published var startupError: String?
 
-    private let session: URLSession = {
+    let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 18
         config.timeoutIntervalForResource = 120
@@ -275,7 +403,7 @@ final class MacBackendController: ObservableObject {
         }
     }
 
-    func launchVideoInIINA(path: String, authorizedURL: URL? = nil) async throws {
+    func launchVideoInIINA(path: String, authorizedURL: URL? = nil, startAt: Double? = nil) async throws {
         try await ensureBackend()
         if let authorizedURL {
             var check = URLRequest(url: authorizedURL, timeoutInterval: 8)
@@ -288,11 +416,41 @@ final class MacBackendController: ObservableObject {
         }
         let client = try await OpenListClient.connect(session)
         let video = try await client.file(at: path)
-        let subtitle = try? await client.subtitle(for: video, at: path)
-        try openIINA(client.originalURL(for: path, details: video), path: path, title: video.name, subtitle: subtitle)
+        let subtitles = (try? await client.allSubtitles(for: video, at: path)) ?? []
+        try openIINA(client.originalURL(for: path, details: video), path: path, title: video.name, subtitles: subtitles, startAt: startAt)
     }
 
-    private func openIINA(_ url: URL, path: String, title: String, subtitle: URL?) throws {
+    func resolveCastItem(at path: String, authorizedURL: URL? = nil) async throws -> MacCastItem {
+        try await ensureBackend()
+        if let authorizedURL {
+            var check = URLRequest(url: authorizedURL, timeoutInterval: 8)
+            check.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            let (bytes, response) = try await session.bytes(for: check)
+            defer { bytes.task.cancel() }
+            guard (response as? HTTPURLResponse)?.statusCode == 206 else {
+                throw OpenListError("投屏链接已失效，请刷新后重试。")
+            }
+        }
+        let client = try await OpenListClient.connect(session)
+        let video = try await client.file(at: path)
+        let subtitles = (try? await client.allSubtitles(for: video, at: path)) ?? []
+        var initialPos: Double = 0
+        if let saved = MacCloudSyncManager.shared.savedProgress(for: path),
+           saved.position >= 3,
+           (saved.duration <= 0 || saved.position < saved.duration - 30) {
+            initialPos = saved.position
+        }
+        return MacCastItem(
+            videoPath: path,
+            title: video.name,
+            videoURL: client.originalURL(for: path, details: video),
+            subtitles: subtitles,
+            fileSize: max(0, video.size),
+            initialPosition: initialPos
+        )
+    }
+
+    private func openIINA(_ url: URL, path: String, title: String, subtitles: [MacSubtitleTrack], startAt: Double? = nil) throws {
         guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.colliderli.iina") else {
             throw OpenListError("请先安装 IINA。")
         }
@@ -301,10 +459,15 @@ final class MacBackendController: ObservableObject {
             throw OpenListError("这份 IINA 缺少播放启动程序。")
         }
         var args = ["--no-stdin", "--mpv-force-media-title=\(title)"]
-        if let subtitle { args += ["--mpv-sub-files=\(subtitle.path)", "--mpv-sid=auto"] }
-        if let saved = MacCloudSyncManager.shared.savedProgress(for: path),
-           saved.position >= 3,
-           (saved.duration <= 0 || saved.position < saved.duration - 30) {
+        if !subtitles.isEmpty {
+            let paths = subtitles.map(\.localURL.path).joined(separator: ":")
+            args += ["--mpv-sub-files=\(paths)", "--mpv-sid=auto"]
+        }
+        if let startAt, startAt >= 3 {
+            args += ["--mpv-start=\(Int(startAt))"]
+        } else if let saved = MacCloudSyncManager.shared.savedProgress(for: path),
+                  saved.position >= 3,
+                  (saved.duration <= 0 || saved.position < saved.duration - 30) {
             args += ["--mpv-start=\(Int(saved.position))"]
         }
         var trackedSocket: String?
