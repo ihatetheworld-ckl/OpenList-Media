@@ -754,6 +754,7 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
     private let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
     private let lock = NSLock()
     private var listener: NWListener?
+    private var activeHandlers: [UUID: LocalPlaybackConnHandler] = [:]
 
     init(upstreamURL: URL, fileSize: Int64, fileName: String, chunkSize: Int64, maxChunks: Int, prefetchAhead: Int) {
         if var comps = URLComponents(url: upstreamURL, resolvingAgainstBaseURL: false),
@@ -811,12 +812,15 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
     }
 
     func stop() {
-        let l = lock.withLock { () -> NWListener? in
+        let (l, handlers) = lock.withLock { () -> (NWListener?, [LocalPlaybackConnHandler]) in
             let cur = listener
+            let hs = Array(activeHandlers.values)
             listener = nil
-            return cur
+            activeHandlers.removeAll()
+            return (cur, hs)
         }
         l?.cancel()
+        handlers.forEach { $0.cancel() }
         store.reset()
         session.invalidateAndCancel()
     }
@@ -898,7 +902,15 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
     }
 
     private func serve(_ conn: NWConnection) {
-        let handler = LocalPlaybackConnHandler(conn: conn, proxy: self, queue: queue)
+        let handler = LocalPlaybackConnHandler(conn: conn, proxy: self, queue: queue) { [weak self] finishedID in
+            guard let self else { return }
+            _ = self.lock.withLock {
+                self.activeHandlers.removeValue(forKey: finishedID)
+            }
+        }
+        lock.withLock {
+            activeHandlers[handler.id] = handler
+        }
         handler.start()
     }
 
@@ -914,17 +926,26 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
     }
 
     fileprivate final class LocalPlaybackConnHandler: @unchecked Sendable {
+        let id = UUID()
         private let conn: NWConnection
         private let proxy: LocalPlaybackProxy
         private let queue: DispatchQueue
+        private let onFinished: (UUID) -> Void
         private var headerBuf = Data()
         private var streamTask: Task<Void, Never>?
         private var closed = false
 
-        init(conn: NWConnection, proxy: LocalPlaybackProxy, queue: DispatchQueue) {
+        init(conn: NWConnection, proxy: LocalPlaybackProxy, queue: DispatchQueue, onFinished: @escaping (UUID) -> Void) {
             self.conn = conn
             self.proxy = proxy
             self.queue = queue
+            self.onFinished = onFinished
+        }
+
+        func cancel() {
+            queue.async { [self] in
+                cleanup()
+            }
         }
 
         func start() {
@@ -945,6 +966,7 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
             streamTask?.cancel()
             streamTask = nil
             conn.cancel()
+            onFinished(id)
         }
 
         private func readHeaders() {

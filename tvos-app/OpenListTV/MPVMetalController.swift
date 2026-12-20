@@ -735,6 +735,7 @@ private final class TVLocalPlaybackProxy: @unchecked Sendable {
     private let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
     private let lock = NSLock()
     private var listener: NWListener?
+    private var activeHandlers: [UUID: TVPlaybackConnHandler] = [:]
 
     init(upstreamURL: URL, fileSize: Int64, fileName: String, chunkSize: Int64, maxChunks: Int, prefetchAhead: Int) {
         if var comps = URLComponents(url: upstreamURL, resolvingAgainstBaseURL: false),
@@ -788,10 +789,13 @@ private final class TVLocalPlaybackProxy: @unchecked Sendable {
     }
 
     func stop() {
-        let l = lock.withLock { () -> NWListener? in
-            let cur = listener; listener = nil; return cur
+        let (l, handlers) = lock.withLock { () -> (NWListener?, [TVPlaybackConnHandler]) in
+            let cur = listener; let hs = Array(activeHandlers.values)
+            listener = nil; activeHandlers.removeAll()
+            return (cur, hs)
         }
         l?.cancel()
+        handlers.forEach { $0.cancel() }
         store.reset()
         session.invalidateAndCancel()
     }
@@ -870,7 +874,16 @@ private final class TVLocalPlaybackProxy: @unchecked Sendable {
     }
 
     private func serve(_ conn: NWConnection) {
-        TVPlaybackConnHandler(conn: conn, proxy: self, queue: queue).start()
+        let handler = TVPlaybackConnHandler(conn: conn, proxy: self, queue: queue) { [weak self] finishedID in
+            guard let self else { return }
+            _ = self.lock.withLock {
+                self.activeHandlers.removeValue(forKey: finishedID)
+            }
+        }
+        lock.withLock {
+            activeHandlers[handler.id] = handler
+        }
+        handler.start()
     }
 
     fileprivate func videoMime() -> String {
@@ -885,15 +898,23 @@ private final class TVLocalPlaybackProxy: @unchecked Sendable {
     }
 
     fileprivate final class TVPlaybackConnHandler: @unchecked Sendable {
+        let id = UUID()
         private let conn: NWConnection
         private let proxy: TVLocalPlaybackProxy
         private let queue: DispatchQueue
+        private let onFinished: (UUID) -> Void
         private var headerBuf = Data()
         private var streamTask: Task<Void, Never>?
         private var closed = false
 
-        init(conn: NWConnection, proxy: TVLocalPlaybackProxy, queue: DispatchQueue) {
-            self.conn = conn; self.proxy = proxy; self.queue = queue
+        init(conn: NWConnection, proxy: TVLocalPlaybackProxy, queue: DispatchQueue, onFinished: @escaping (UUID) -> Void) {
+            self.conn = conn; self.proxy = proxy; self.queue = queue; self.onFinished = onFinished
+        }
+
+        func cancel() {
+            queue.async { [self] in
+                cleanup()
+            }
         }
 
         func start() {
@@ -913,6 +934,7 @@ private final class TVLocalPlaybackProxy: @unchecked Sendable {
             closed = true
             streamTask?.cancel(); streamTask = nil
             conn.cancel()
+            onFinished(id)
         }
 
         private func readHeaders() {

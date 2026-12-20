@@ -522,6 +522,8 @@ final class MacLANMediaCastRelay {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "local.openlist.macos.cast-relay", qos: .userInitiated)
     private let counters = MacRelayCounters()
+    private let handlersLock = NSLock()
+    private var activeHandlers: [UUID: MacDirectTCPRelayHandler] = [:]
 
     private(set) var port: UInt16 = 0
     private var token: String = ""
@@ -640,6 +642,12 @@ final class MacLANMediaCastRelay {
     func stop() {
         listener?.cancel()
         listener = nil
+        let handlers = handlersLock.withLock { () -> [MacDirectTCPRelayHandler] in
+            let list = Array(activeHandlers.values)
+            activeHandlers.removeAll()
+            return list
+        }
+        handlers.forEach { $0.cancel() }
         chunkCache?.stop()
         chunkCache = nil
         subtitlePayloads.removeAll()
@@ -665,13 +673,23 @@ final class MacLANMediaCastRelay {
             chunkCache: chunkCache,
             subtitlePayloads: subtitlePayloads,
             counters: counters,
-            queue: queue
+            queue: queue,
+            onFinished: { [weak self] finishedID in
+                guard let self else { return }
+                _ = self.handlersLock.withLock {
+                    self.activeHandlers.removeValue(forKey: finishedID)
+                }
+            }
         )
+        handlersLock.withLock {
+            activeHandlers[handler.id] = handler
+        }
         handler.start()
     }
 }
 
 private final class MacDirectTCPRelayHandler: @unchecked Sendable {
+    let id = UUID()
     private let connection: NWConnection
     private let token: String
     private let videoExt: String
@@ -681,6 +699,7 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
     private let counters: MacRelayCounters
     private let queue: DispatchQueue
     private let pathPrefix: String
+    private let onFinished: (UUID) -> Void
 
     private var headerBuffer = Data()
     private var streamTask: Task<Void, Never>?
@@ -696,7 +715,8 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
         subtitlePayloads: [(ext: String, contentType: String, data: Data, track: MacSubtitleTrack)],
         counters: MacRelayCounters,
         queue: DispatchQueue,
-        pathPrefix: String? = nil
+        pathPrefix: String? = nil,
+        onFinished: @escaping (UUID) -> Void = { _ in }
     ) {
         self.connection = connection
         self.token = token
@@ -707,6 +727,7 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
         self.counters = counters
         self.queue = queue
         self.pathPrefix = pathPrefix ?? "/cast/\(token)/"
+        self.onFinished = onFinished
     }
 
     func start() {
@@ -726,6 +747,12 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
         connection.start(queue: queue)
     }
 
+    func cancel() {
+        queue.async { [self] in
+            cleanup()
+        }
+    }
+
     private func cleanup() {
         guard !finished else { return }
         finished = true
@@ -736,6 +763,7 @@ private final class MacDirectTCPRelayHandler: @unchecked Sendable {
             counters.connectionClosed()
         }
         connection.cancel()
+        onFinished(id)
     }
 
     private func readHTTPHeader() {
@@ -2528,6 +2556,7 @@ final class MacLocalPlaybackProxy: @unchecked Sendable {
     private var token: String = ""
     private var videoExt: String = "mp4"
     private var videoSize: Int64 = 0
+    private var activeHandlers: [UUID: MacDirectTCPRelayHandler] = [:]
 
     private lazy var proxySession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -2602,6 +2631,7 @@ final class MacLocalPlaybackProxy: @unchecked Sendable {
     func stop() {
         let old = takeState()
         old.listener?.cancel()
+        old.handlers.forEach { $0.cancel() }
         old.cache?.stop()
         counters.reset()
     }
@@ -2616,9 +2646,11 @@ final class MacLocalPlaybackProxy: @unchecked Sendable {
         }
     }
 
-    private func takeState() -> (listener: NWListener?, cache: MacRelayChunkCache?) {
+    private func takeState() -> (listener: NWListener?, cache: MacRelayChunkCache?, handlers: [MacDirectTCPRelayHandler]) {
         lock.withLock {
-            let old = (self.listener, self.chunkCache)
+            let handlers = Array(self.activeHandlers.values)
+            self.activeHandlers.removeAll()
+            let old = (self.listener, self.chunkCache, handlers)
             self.listener = nil
             self.chunkCache = nil
             self.token = ""
@@ -2653,8 +2685,17 @@ final class MacLocalPlaybackProxy: @unchecked Sendable {
             subtitlePayloads: [],
             counters: counters,
             queue: queue,
-            pathPrefix: "/stream/\(snap.token)/"
+            pathPrefix: "/stream/\(snap.token)/",
+            onFinished: { [weak self] finishedID in
+                guard let self else { return }
+                _ = self.lock.withLock {
+                    self.activeHandlers.removeValue(forKey: finishedID)
+                }
+            }
         )
+        lock.withLock {
+            activeHandlers[handler.id] = handler
+        }
         handler.start()
     }
 }
