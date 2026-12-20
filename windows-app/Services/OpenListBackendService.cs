@@ -25,8 +25,24 @@ public sealed class AppPaths
 
     public AppPaths()
     {
-        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        RootDir = Path.Combine(localApp, "OpenList");
+        AppBaseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (File.Exists(Path.Combine(AppBaseDir, "portable.mode")) || Directory.Exists(Path.Combine(AppBaseDir, "data")))
+        {
+            RootDir = AppBaseDir;
+        }
+        else
+        {
+            var parentDir = Directory.GetParent(AppBaseDir)?.FullName;
+            if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(Path.Combine(parentDir, "data")))
+            {
+                RootDir = parentDir;
+            }
+            else
+            {
+                var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                RootDir = Path.Combine(localApp, "OpenList");
+            }
+        }
         DataDir = Path.Combine(RootDir, "data");
         SubtitleCacheDir = Path.Combine(RootDir, "cache", "subtitles");
         PosterCacheDir = Path.Combine(RootDir, "cache", "posters");
@@ -35,7 +51,6 @@ public sealed class AppPaths
         MetaCacheFile = Path.Combine(RootDir, "media_meta_cache_v4.json");
         AdminPasswordDpapiFile = Path.Combine(RootDir, "admin_password.dpapi");
         AdminPasswordPlainFile = Path.Combine(RootDir, "admin_password.txt");
-        AppBaseDir = AppContext.BaseDirectory;
     }
 
     public string OpenListExePath
