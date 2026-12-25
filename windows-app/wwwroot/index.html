@@ -6,58 +6,193 @@
   <title>OpenList Media</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body>
-  <div class="app-shell">
-    <aside class="sidebar">
+<body data-finish="obsidian">
+  <div class="app-shell" id="appShell">
+    <!-- Minimalist Floating Left Rail -->
+    <aside class="sidebar" id="sidebar">
       <div class="brand">
-        <div class="brand-badge">OL</div>
-        <div>
+        <img src="/logo.png" class="brand-logo" alt="OpenList" />
+        <div class="brand-text">
           <div class="brand-title">OpenList</div>
           <div class="brand-sub" id="sidebarSyncBadge">加载中…</div>
         </div>
+        <button class="icon-btn subtle sidebar-collapse-btn" id="btnToggleSidebar" title="折叠 / 展开侧栏">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+            <line x1="9" y1="4" x2="9" y2="20"></line>
+          </svg>
+        </button>
       </div>
 
-      <nav class="nav-list">
-        <button class="nav-item active" data-tab="library">🎬 海报墙</button>
-        <button class="nav-item" data-tab="continue">▶ 继续观看</button>
-        <button class="nav-item" data-tab="files">📁 全部文件</button>
-        <button class="nav-item" data-tab="search">🔍 全库搜索</button>
-        <button class="nav-item" data-tab="storages">☁ 存储与夸克</button>
-        <button class="nav-item" data-tab="sync">🔄 云同步</button>
+      <nav class="nav-list" aria-label="主导航">
+        <button class="nav-item active" data-tab="library" title="海报墙">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="10" rx="1.6"></rect>
+            <rect x="14" y="3" width="7" height="6" rx="1.6"></rect>
+            <rect x="14" y="12" width="7" height="9" rx="1.6"></rect>
+            <rect x="3" y="16" width="7" height="5" rx="1.6"></rect>
+          </svg>
+          <span class="nav-label">海报墙</span>
+        </button>
+        <button class="nav-item" data-tab="history" title="观看历史">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+            <path d="M3 3v5h5"></path>
+            <path d="M12 7v5l3.5 2"></path>
+          </svg>
+          <span class="nav-label">观看历史</span>
+        </button>
+        <button class="nav-item" data-tab="files" title="文件浏览">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4H9l2 2.5h7.5A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"></path>
+          </svg>
+          <span class="nav-label">文件浏览</span>
+        </button>
+        <button class="nav-item" data-tab="storages" title="存储片源">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 18h10a4 4 0 0 0 .9-7.9A5.5 5.5 0 0 0 7.2 8.7 3.8 3.8 0 0 0 7 18z"></path>
+          </svg>
+          <span class="nav-label">存储片源</span>
+        </button>
+        <button class="nav-item" data-tab="settings" title="云同步与设置">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span class="nav-label">云同步与设置</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
-        <div class="pill-status" id="backendStatusPill">
-          <span class="dot"></span>
-          <span id="backendStatusText">内核检查中…</span>
+        <div class="rail-status" id="backendStatusPill" title="本地内核与 mpv 状态">
+          <span class="pill-text" id="backendStatusText">内核检查中…</span>
         </div>
-        <button class="btn-ghost small" id="btnOpenCastGlobal">📺 投屏遥控器</button>
-        <button class="btn-ghost small" id="btnOpenWebAdmin">⚙ OpenList 网页后台</button>
+        <button class="sidebar-action" id="btnOpenCastGlobal" title="投屏遥控器">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
+            <line x1="2" y1="20" x2="2.01" y2="20"></line>
+          </svg>
+          <span class="nav-label">投屏遥控器</span>
+        </button>
       </div>
     </aside>
 
+    <!-- Main Edge-to-Edge Stage -->
     <main class="main-stage">
-      <header class="topbar">
-        <div class="topbar-left" id="topbarTitle">海报墙</div>
+      <!-- Floating Transparent Header (overlays hero seamlessly) -->
+      <header class="topbar" id="topbar">
+        <div class="topbar-left">
+          <div class="nav-arrows">
+            <button class="icon-btn frosted-sm" id="btnNavBack" disabled title="后退 (Alt+←)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6"></polyline>
+              </svg>
+            </button>
+            <button class="icon-btn frosted-sm" id="btnNavForward" disabled title="前进 (Alt+→)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+          </div>
+          <div class="topbar-crumb" id="topbarTitle"></div>
+          <div class="header-cats hidden" id="headerCats">
+            <button class="cat-tab active" data-cat="all">全部</button>
+            <button class="cat-tab" data-cat="movie">电影</button>
+            <button class="cat-tab" data-cat="tv">剧集</button>
+            <button class="cat-tab" data-cat="collection">合集</button>
+          </div>
+        </div>
+
         <div class="topbar-right">
-          <button class="btn-secondary" id="btnSyncQuick">↻ 立即同步</button>
+          <!-- Direct Inline Search (NO modal popup!) -->
+          <div class="inline-search-wrap" id="inlineSearchWrap">
+            <div class="inline-search-box" id="inlineSearchBox">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7"></circle>
+                <line x1="20" y1="20" x2="16.2" y2="16.2"></line>
+              </svg>
+              <input type="text" id="inlineSearchInput" placeholder="搜索片名、演员、年份…" autocomplete="off" />
+              <span class="search-spinner hidden" id="inlineSearchSpinner"></span>
+              <button class="search-clear hidden" id="inlineSearchClear" title="清空">
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <line x1="18" y1="6" x2="6" y2="18"></line>
+                  <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+              </button>
+            </div>
+            <div class="search-dropdown hidden" id="searchDropdown">
+              <div class="search-drop-list" id="searchDropList"></div>
+              <div class="search-drop-foot">
+                <span>直接输入即搜</span>
+                <span>↑↓ 选择 · Enter 打开</span>
+              </div>
+            </div>
+          </div>
+
+          <button class="icon-btn frosted" id="btnSyncQuick" title="立即与云端同步">
+            <svg id="syncQuickIcon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+              <path d="M16 16h5v5"></path>
+            </svg>
+          </button>
+
+          <button class="icon-btn frosted" id="btnTopCast" title="投屏遥控器">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
+              <line x1="2" y1="20" x2="2.01" y2="20"></line>
+            </svg>
+            <span class="cast-live-dot abs hidden" id="topCastDot"></span>
+          </button>
         </div>
       </header>
+
       <div class="content-scroll" id="mainContent"></div>
     </main>
   </div>
 
-  <!-- Rematch Modal -->
+  <!-- Floating Bottom Cast Mini Dock -->
+  <div class="cast-mini-dock hidden" id="castMiniDock">
+    <div class="mini-progress-track"><div class="mini-progress-fill" id="miniCastProgress"></div></div>
+    <div class="mini-left" id="miniCastExpand">
+      <div class="mini-meta">
+        <div class="mini-title" id="miniCastTitle">正在投屏</div>
+        <div class="mini-sub" id="miniCastSub">电视已连接</div>
+      </div>
+    </div>
+    <div class="mini-center">
+      <button class="icon-btn subtle" id="miniBack15" title="后退 15 秒">-15</button>
+      <button class="mini-play-btn" id="miniPlayPause" title="播放 / 暂停">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="8,5 19,12 8,19"></polygon></svg>
+      </button>
+      <button class="icon-btn subtle" id="miniFwd15" title="快进 15 秒">+15</button>
+    </div>
+    <div class="mini-right">
+      <div class="mini-vol">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+        <input type="range" id="miniVolSlider" min="0" max="100" value="50" />
+      </div>
+      <button class="btn-glass small" id="miniOpenRemote">遥控器</button>
+    </div>
+  </div>
+
+  <!-- Context Menu -->
+  <div class="context-menu hidden" id="contextMenu"></div>
+
+  <!-- Rematch TMDB Modal -->
   <div class="modal-backdrop hidden" id="rematchModal">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>修正 TMDB 匹配</h3>
-        <button class="icon-btn" id="closeRematchModal">✕</button>
+        <h3>修正 TMDB 影视匹配</h3>
+        <button class="icon-btn subtle" id="closeRematchModal">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
       </div>
       <div class="modal-body">
         <div class="input-row">
           <input type="text" id="rematchQuery" placeholder="输入影视名称搜索 TMDB…" />
-          <button class="btn-primary" id="btnRematchSearch">搜索</button>
+          <button class="btn-primary small" id="btnRematchSearch">搜索</button>
         </div>
         <div class="rematch-results" id="rematchResults"></div>
       </div>
@@ -69,12 +204,14 @@
     <div class="modal-card narrow">
       <div class="modal-header">
         <h3>夸克网盘扫码登录</h3>
-        <button class="icon-btn" id="closeQuarkModal">✕</button>
+        <button class="icon-btn subtle" id="closeQuarkModal">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
       </div>
       <div class="modal-body center">
-        <div class="input-row">
+        <div class="input-row full">
           <input type="text" id="quarkMountInput" value="/Quark-Web" placeholder="挂载路径，如 /Quark-Web" />
-          <button class="btn-secondary" id="btnQuarkRefresh">刷新二维码</button>
+          <button class="btn-secondary small" id="btnQuarkRefresh">刷新</button>
         </div>
         <div class="qr-box" id="quarkQrBox">加载中…</div>
         <div class="qr-status" id="quarkQrStatus">正在获取二维码…</div>
@@ -82,25 +219,27 @@
     </div>
   </div>
 
-  <!-- Cast Remote Modal -->
+  <!-- Apple TV Style Cast Remote Modal -->
   <div class="modal-backdrop hidden" id="castModal">
     <div class="modal-card cast-modal">
       <div class="cast-left">
         <div class="cast-media-head">
+          <div class="cast-eyebrow">局域网原画投屏</div>
           <div class="cast-title" id="castMediaTitle">未选择影片</div>
           <div class="cast-sub-badge" id="castSubBadge">等待选择电视…</div>
         </div>
         <div class="cast-section-head">
-          <span>局域网电视 / OpenList TV</span>
-          <button class="btn-secondary small" id="btnCastScan">刷新扫描</button>
+          <span>可用接收设备</span>
+          <button class="btn-glass small" id="btnCastScan">重新扫描</button>
         </div>
         <div class="cast-device-list" id="castDeviceList"></div>
         <div class="input-row">
-          <input type="text" id="castManualIp" placeholder="手动输入电视 IP (如 192.168.1.57)" />
+          <input type="text" id="castManualIp" placeholder="手动 IP (如 192.168.1.57)" />
           <button class="btn-secondary small" id="btnCastManual">直连</button>
         </div>
         <div class="cast-telemetry" id="castTelemetry"></div>
       </div>
+
       <div class="cast-right">
         <div class="cast-remote-head">
           <div>
@@ -108,8 +247,10 @@
             <div class="cast-remote-state" id="castRemoteState">请在左侧选择设备</div>
           </div>
           <div class="cast-remote-actions">
-            <button class="btn-secondary small" id="btnSwitchLocal">切回 mpv 播放</button>
-            <button class="icon-btn" id="closeCastModal">✕</button>
+            <button class="btn-glass small" id="btnSwitchLocal">切回 mpv 播放</button>
+            <button class="icon-btn subtle" id="closeCastModal">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+            </button>
           </div>
         </div>
 
@@ -122,28 +263,55 @@
         </div>
 
         <div class="remote-center">
-          <div class="clickpad">
-            <button class="pad-btn pad-up" id="padVolUp" title="音量 +5">🔊+</button>
-            <button class="pad-btn pad-down" id="padVolDown" title="音量 -5">🔉-</button>
-            <button class="pad-btn pad-left" id="padBack15" title="后退 15 秒">-15s</button>
-            <button class="pad-btn pad-right" id="padFwd15" title="快进 15 秒">+15s</button>
-            <button class="pad-center" id="padPlayPause">▶</button>
+          <div class="atv-clickpad">
+            <button class="pad-btn pad-up" id="padVolUp" title="音量 +5 (↑)">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"></polyline></svg>
+            </button>
+            <button class="pad-btn pad-down" id="padVolDown" title="音量 -5 (↓)">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </button>
+            <button class="pad-btn pad-left" id="padBack15" title="后退 15 秒 (←)">-15s</button>
+            <button class="pad-btn pad-right" id="padFwd15" title="快进 15 秒 (→)">+15s</button>
+            <button class="pad-center" id="padPlayPause" title="播放 / 暂停 (Space)">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><polygon points="8,5 19,12 8,19"></polygon></svg>
+            </button>
           </div>
+
           <div class="remote-side-controls">
             <div class="btn-grid">
-              <button class="btn-remote" id="btnBack30">⏪ -30s</button>
-              <button class="btn-remote" id="btnFwd30">⏩ +30s</button>
-              <button class="btn-remote" id="btnMute">🔇 静音</button>
-              <button class="btn-remote danger" id="btnStopCast">⏹ 停止投屏</button>
+              <button class="btn-remote" id="btnBack30">后退 30s</button>
+              <button class="btn-remote" id="btnFwd30">快进 30s</button>
+              <button class="btn-remote" id="btnMute">静音切换</button>
+              <button class="btn-remote danger" id="btnStopCast">停止投屏</button>
             </div>
             <div class="vol-row">
-              <span>音量 <strong id="castVolLabel">50%</strong></span>
+              <span>电视音量 <strong id="castVolLabel">50%</strong></span>
               <input type="range" id="castVolSlider" min="0" max="100" value="50" />
             </div>
             <div class="tracks-row" id="castTracksRow"></div>
+            <div class="shortcut-tip">快捷键：<kbd>Space</kbd> 播放/暂停 · <kbd>←/→</kbd> 15s · <kbd>↑/↓</kbd> 音量</div>
           </div>
         </div>
         <div class="cast-error hidden" id="castErrorText"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Confirm Modal -->
+  <div class="modal-backdrop hidden" id="confirmModal">
+    <div class="modal-card narrow">
+      <div class="modal-header">
+        <h3 id="confirmTitle">确认操作</h3>
+        <button class="icon-btn subtle" id="closeConfirmModal">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-msg" id="confirmMessage"></p>
+        <div class="confirm-actions">
+          <button class="btn-secondary small" id="btnConfirmCancel">取消</button>
+          <button class="btn-danger small" id="btnConfirmOk">确认</button>
+        </div>
       </div>
     </div>
   </div>

@@ -3,15 +3,15 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="OpenList Media"
-        Width="1360"
-        Height="860"
-        MinWidth="960"
+        Width="1400"
+        Height="880"
+        MinWidth="980"
         MinHeight="640"
-        Background="#0B0E14"
+        Background="#08080A"
         WindowStartupLocation="CenterScreen">
-    <Grid Background="#0B0E14">
-        <wv2:WebView2 x:Name="WebView" DefaultBackgroundColor="#FF0B0E14" />
-        <Border x:Name="LoadingOverlay" Background="#0B0E14">
+    <Grid Background="#08080A">
+        <wv2:WebView2 x:Name="WebView" DefaultBackgroundColor="#FF08080A" />
+        <Border x:Name="LoadingOverlay" Background="#08080A">
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                 <TextBlock Text="OpenList Media" Foreground="#F8FAFC" FontSize="28" FontWeight="SemiBold" HorizontalAlignment="Center" />
                 <TextBlock x:Name="LoadingStatus" Text="正在启动本地 OpenList 内核与海报墙…" Foreground="#94A3B8" FontSize="14" Margin="0,12,0,0" HorizontalAlignment="Center" />

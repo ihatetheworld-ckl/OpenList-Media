@@ -79,6 +79,7 @@ public sealed class LocalSyncState
     [JsonPropertyName("knownMounts")] public List<string> KnownMounts { get; set; } = [];
     [JsonPropertyName("deletedMounts")] public Dictionary<string, long> DeletedMounts { get; set; } = [];
     [JsonPropertyName("playbackProgress")] public Dictionary<string, PlaybackProgressEntry> PlaybackProgress { get; set; } = [];
+    [JsonPropertyName("deletedPlaybackProgress")] public Dictionary<string, long> DeletedPlaybackProgress { get; set; } = [];
     [JsonPropertyName("lastSyncTime")] public long? LastSyncTime { get; set; }
     [JsonPropertyName("libraryFolders")] public List<string> LibraryFolders { get; set; } = [];
     [JsonPropertyName("libraryFoldersUpdatedAt")] public long LibraryFoldersUpdatedAt { get; set; }
@@ -155,6 +156,7 @@ public sealed class CloudSyncService
         double storedPos = (duration - position < 30) ? 0 : position;
         lock (_stateLock)
         {
+            _state.DeletedPlaybackProgress.Remove(path);
             _state.PlaybackProgress[path] = new PlaybackProgressEntry
             {
                 Position = storedPos,
@@ -165,6 +167,40 @@ public sealed class CloudSyncService
             SaveStateUnlocked();
         }
         if (pushImmediately && IsSignedIn)
+        {
+            _ = Task.Run(() => SyncIfSignedInAsync());
+        }
+    }
+
+    public void RemovePlaybackProgress(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        lock (_stateLock)
+        {
+            _state.PlaybackProgress.Remove(path);
+            _state.DeletedPlaybackProgress[path] = now;
+            SaveStateUnlocked();
+        }
+        if (IsSignedIn)
+        {
+            _ = Task.Run(() => SyncIfSignedInAsync());
+        }
+    }
+
+    public void ClearAllPlaybackProgress()
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        lock (_stateLock)
+        {
+            foreach (var key in _state.PlaybackProgress.Keys.ToList())
+            {
+                _state.DeletedPlaybackProgress[key] = now;
+            }
+            _state.PlaybackProgress.Clear();
+            SaveStateUnlocked();
+        }
+        if (IsSignedIn)
         {
             _ = Task.Run(() => SyncIfSignedInAsync());
         }
@@ -509,6 +545,7 @@ public sealed class CloudSyncService
         var localStorages = localItems.Select(x => x.rec).ToList();
         Dictionary<string, long> localDeleted;
         Dictionary<string, PlaybackProgressEntry> localProgress;
+        Dictionary<string, long> localDeletedProgress;
         List<string> localFolders;
         long localFoldersTs;
         Dictionary<string, MediaOverride> localOverrides;
@@ -518,6 +555,7 @@ public sealed class CloudSyncService
         {
             localDeleted = new Dictionary<string, long>(_state.DeletedMounts);
             localProgress = new Dictionary<string, PlaybackProgressEntry>(_state.PlaybackProgress);
+            localDeletedProgress = new Dictionary<string, long>(_state.DeletedPlaybackProgress);
             localFolders = [.. _state.LibraryFolders];
             localFoldersTs = _state.LibraryFoldersUpdatedAt;
             localOverrides = new Dictionary<string, MediaOverride>(_state.MediaOverrides);
@@ -536,6 +574,10 @@ public sealed class CloudSyncService
             {
                 settings["media_overrides"] = JsonSerializer.Serialize(localOverrides);
                 settings["media_overrides_ts"] = localOverridesTs.ToString(CultureInfo.InvariantCulture);
+            }
+            if (localDeletedProgress.Count > 0)
+            {
+                settings["deleted_playback_progress"] = JsonSerializer.Serialize(localDeletedProgress);
             }
             return new SyncPayload
             {
@@ -606,6 +648,21 @@ public sealed class CloudSyncService
             mergedSettings["media_overrides_ts"] = localOverridesTs.ToString(CultureInfo.InvariantCulture);
         }
 
+        var mergedDeletedProgress = new Dictionary<string, long>(localDeletedProgress);
+        if (remote.Settings.TryGetValue("deleted_playback_progress", out var remoteDelRaw) && !string.IsNullOrEmpty(remoteDelRaw))
+        {
+            try
+            {
+                var remoteDel = JsonSerializer.Deserialize<Dictionary<string, long>>(remoteDelRaw);
+                if (remoteDel != null)
+                {
+                    foreach (var (k, ts) in remoteDel)
+                        mergedDeletedProgress[k] = Math.Max(mergedDeletedProgress.GetValueOrDefault(k), ts);
+                }
+            }
+            catch { }
+        }
+
         var mergedProgress = new Dictionary<string, PlaybackProgressEntry>(localProgress);
         foreach (var (p, entry) in remote.PlaybackProgress)
         {
@@ -615,6 +672,20 @@ public sealed class CloudSyncService
                 mergedProgress[p] = entry;
             }
         }
+        foreach (var (p, delTs) in mergedDeletedProgress.ToList())
+        {
+            if (mergedProgress.TryGetValue(p, out var entry))
+            {
+                if (entry.UpdatedAt <= delTs)
+                    mergedProgress.Remove(p);
+                else
+                    mergedDeletedProgress.Remove(p);
+            }
+        }
+        if (mergedDeletedProgress.Count > 0)
+            mergedSettings["deleted_playback_progress"] = JsonSerializer.Serialize(mergedDeletedProgress);
+        else
+            mergedSettings.Remove("deleted_playback_progress");
 
         return new SyncPayload
         {
@@ -710,6 +781,20 @@ public sealed class CloudSyncService
         }
         if (long.TryParse(settings.GetValueOrDefault("media_overrides_ts"), out var ots))
             _state.MediaOverridesUpdatedAt = Math.Max(_state.MediaOverridesUpdatedAt, ots);
+
+        if (settings.TryGetValue("deleted_playback_progress", out var delRaw) && !string.IsNullOrEmpty(delRaw))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, long>>(delRaw);
+                if (parsed != null)
+                {
+                    foreach (var (k, ts) in parsed)
+                        _state.DeletedPlaybackProgress[k] = Math.Max(_state.DeletedPlaybackProgress.GetValueOrDefault(k), ts);
+                }
+            }
+            catch { }
+        }
     }
 
     private static bool PayloadsEquivalent(SyncPayload a, SyncPayload b)

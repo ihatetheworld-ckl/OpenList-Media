@@ -150,10 +150,27 @@ public sealed class LocalApiBridgeServer
 
             case "/api/win/search":
             {
-                var kw = query["q"] ?? "";
+                var kw = (query["q"] ?? "").Trim();
                 var parent = query["parent"] ?? "/";
-                var hits = await _backend.SearchFilesAsync(kw, parent);
-                await WriteJsonAsync(res, 200, new { results = hits });
+                var deep = string.Equals(query["deep"], "true", StringComparison.OrdinalIgnoreCase);
+                var results = await MultiTierSearchAsync(kw, parent, deep);
+                await WriteJsonAsync(res, 200, new { results });
+                return;
+            }
+
+            case "/api/win/history/delete" when method == "POST":
+            {
+                var body = await ReadJsonBodyAsync(req);
+                var itemPath = body?["path"]?.GetValue<string>() ?? "";
+                _sync.RemovePlaybackProgress(itemPath);
+                await WriteJsonAsync(res, 200, _sync.GetStatusSnapshot());
+                return;
+            }
+
+            case "/api/win/history/clear" when method == "POST":
+            {
+                _sync.ClearAllPlaybackProgress();
+                await WriteJsonAsync(res, 200, _sync.GetStatusSnapshot());
                 return;
             }
 
@@ -391,6 +408,165 @@ public sealed class LocalApiBridgeServer
                 await WriteJsonAsync(res, 404, new { error = $"Unknown route: {path}" });
                 return;
         }
+    }
+
+    private async Task<List<object>> MultiTierSearchAsync(string keyword, string parent, bool deep)
+    {
+        if (string.IsNullOrWhiteSpace(keyword)) return [];
+        var kw = keyword.Trim();
+        var results = new Dictionary<string, (int score, object item)>(StringComparer.Ordinal);
+        var metaCache = _sync.GetAllCachedMetadata();
+
+        void AddHit(string fullPath, string name, bool isDir, long size, int baseScore)
+        {
+            var norm = CloudSyncService.NormalizePath(fullPath);
+            var parentPath = norm.LastIndexOf('/') is var idx && idx > 0 ? norm[..idx] : "/";
+            var score = baseScore;
+            if (isDir) score += 20;
+            else if (OpenListBackendService.IsVideo(name)) score += 15;
+            if (metaCache.ContainsKey(norm)) score += 25;
+
+            if (!results.TryGetValue(norm, out var existing) || score > existing.score)
+            {
+                results[norm] = (score, new
+                {
+                    parent = parentPath,
+                    name,
+                    path = norm,
+                    is_dir = isDir,
+                    isVideo = !isDir && OpenListBackendService.IsVideo(name),
+                    size
+                });
+            }
+        }
+
+        // Tier 1: Local TMDB metadata cache (titles, original titles, director, year, cast, overview, paths)
+        foreach (var (normPath, meta) in metaCache)
+        {
+            var title = meta["title"]?.GetValue<string>() ?? "";
+            var orig = meta["original_title"]?.GetValue<string>() ?? "";
+            var year = meta["year"]?.GetValue<string>() ?? meta["release_date"]?.GetValue<string>() ?? "";
+            var director = meta["director"]?.GetValue<string>() ?? "";
+            var overview = meta["overview"]?.GetValue<string>() ?? "";
+            var name = normPath.Split('/').LastOrDefault() ?? normPath;
+            var castMatch = false;
+            if (meta["cast"] is JsonArray castArr)
+            {
+                castMatch = castArr.Any(c => (c?["name"]?.GetValue<string>() ?? "").Contains(kw, StringComparison.OrdinalIgnoreCase));
+            }
+
+            int score = 0;
+            if (title.Equals(kw, StringComparison.OrdinalIgnoreCase) || name.Equals(kw, StringComparison.OrdinalIgnoreCase)) score = 1000;
+            else if (title.StartsWith(kw, StringComparison.OrdinalIgnoreCase)) score = 880;
+            else if (title.Contains(kw, StringComparison.OrdinalIgnoreCase)) score = 740;
+            else if (orig.Contains(kw, StringComparison.OrdinalIgnoreCase)) score = 660;
+            else if (name.Contains(kw, StringComparison.OrdinalIgnoreCase)) score = 620;
+            else if (castMatch) score = 520;
+            else if (director.Contains(kw, StringComparison.OrdinalIgnoreCase)) score = 480;
+            else if (year.Contains(kw, StringComparison.OrdinalIgnoreCase)) score = 440;
+            else if (overview.Contains(kw, StringComparison.OrdinalIgnoreCase)) score = 360;
+            else if (normPath.Contains(kw, StringComparison.OrdinalIgnoreCase)) score = 260;
+
+            if (score > 0) AddHit(normPath, name, true, 0, score);
+        }
+
+        // Tier 2a: Native OpenList /api/fs/search (succeeds instantly if server index is enabled)
+        try
+        {
+            var nativeHits = await _backend.SearchFilesAsync(kw, parent);
+            if (nativeHits != null)
+            {
+                foreach (var node in nativeHits)
+                {
+                    if (node is not JsonObject obj) continue;
+                    var p = obj["parent"]?.GetValue<string>() ?? "/";
+                    var n = obj["name"]?.GetValue<string>() ?? "";
+                    if (string.IsNullOrEmpty(n)) continue;
+                    var isDir = obj["is_dir"]?.GetValue<bool>() ?? false;
+                    var sz = obj["size"]?.GetValue<long>() ?? 0;
+                    var full = (p == "/" ? "" : p.TrimEnd('/')) + "/" + n;
+                    AddHit(full, n, isDir, sz, 600);
+                }
+            }
+        }
+        catch { }
+
+        // Tier 2b: Bounded concurrent BFS fallback when deep=true or few hits found
+        if (deep || results.Count < 8)
+        {
+            var seeds = new List<(string path, int depth)>();
+            var snap = _sync.GetStatusSnapshot();
+            var snapJson = JsonSerializer.SerializeToNode(snap);
+            if (snapJson?["libraryFolders"] is JsonArray lf)
+            {
+                foreach (var item in lf)
+                {
+                    var fp = item?.GetValue<string>();
+                    if (!string.IsNullOrEmpty(fp)) seeds.Add((CloudSyncService.NormalizePath(fp), 0));
+                }
+            }
+            if (!seeds.Any(s => s.path == "/")) seeds.Add(("/", 0));
+
+            var queue = new Queue<(string path, int depth)>(seeds);
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            const int maxDirs = 30;
+            const int concurrency = 6;
+            using var gate = new SemaphoreSlim(concurrency);
+
+            while (queue.Count > 0 && visited.Count < maxDirs)
+            {
+                var batch = new List<(string path, int depth)>();
+                while (batch.Count < concurrency && queue.Count > 0 && visited.Count + batch.Count < maxDirs)
+                {
+                    var cand = queue.Dequeue();
+                    if (visited.Add(cand.path)) batch.Add(cand);
+                }
+                if (batch.Count == 0) break;
+
+                var tasks = batch.Select(async node =>
+                {
+                    await gate.WaitAsync();
+                    try
+                    {
+                        var entries = await _backend.ListDirectoryAsync(node.path, false);
+                        return (node, entries);
+                    }
+                    catch
+                    {
+                        return (node, new List<OpenListEntry>());
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }).ToList();
+
+                var completed = await Task.WhenAll(tasks);
+                foreach (var (node, entries) in completed)
+                {
+                    foreach (var e in entries)
+                    {
+                        var full = (node.path == "/" ? "" : node.path.TrimEnd('/')) + "/" + e.Name;
+                        var matched = e.Name.Contains(kw, StringComparison.OrdinalIgnoreCase);
+                        if (matched)
+                        {
+                            var baseScore = e.Name.StartsWith(kw, StringComparison.OrdinalIgnoreCase) ? 760 : 580;
+                            AddHit(full, e.Name, e.IsDir, e.Size, baseScore);
+                        }
+                        if (e.IsDir && node.depth < 2 && !visited.Contains(full))
+                        {
+                            queue.Enqueue((full, node.depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        return results.Values
+            .OrderByDescending(x => x.score)
+            .Take(80)
+            .Select(x => x.item)
+            .ToList();
     }
 
     private async Task ServeStaticAsync(string reqPath, HttpListenerResponse res)
