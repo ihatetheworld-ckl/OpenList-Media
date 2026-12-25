@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import UIKit
 
-struct MediaItem: Identifiable, Hashable {
+struct MediaItem: Identifiable, Hashable, Codable {
     var id: String { path }
     let name: String
     let path: String
@@ -59,12 +59,25 @@ struct ManagedStorage: Identifiable, Hashable {
     let webdavPolicy: String
 }
 
-struct LibraryFolderSection: Identifiable, Hashable {
+struct LibraryFolderSection: Identifiable, Hashable, Codable {
     var id: String { folderPath }
     let folderPath: String
     let folderTitle: String
     let items: [MediaItem]
     let error: String?
+}
+
+struct SearchIndexEntry: Codable, Hashable {
+    let path: String
+    let name: String
+    let isDir: Bool
+    let size: Int64
+}
+
+private struct LibrarySectionsSnapshot: Codable {
+    let rootPath: String
+    let usingCustomFolders: Bool
+    let sections: [LibraryFolderSection]
 }
 
 @MainActor
@@ -86,6 +99,10 @@ final class MediaLibraryStore: ObservableObject {
     @Published var alertMessage: String?
 
     private var directoryCache: [String: [MediaItem]] = [:]
+    private var searchIndex: [String: SearchIndexEntry] = [:]
+    private var searchIndexSaveTask: Task<Void, Never>?
+    private var indexWarmTask: Task<Void, Never>?
+    private var didWarmSearchIndex = false
     private var cachedAdminToken: String?
 
     private let session: URLSession = OpenListConstants.makeLocalLoopbackSession(
@@ -93,14 +110,48 @@ final class MediaLibraryStore: ObservableObject {
         resourceTimeout: 120
     )
 
-    private init() {}
+    private var cachesRootURL: URL {
+        let base = try! FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        return base.appendingPathComponent("OpenList", isDirectory: true)
+    }
+
+    private var libraryCacheURL: URL {
+        cachesRootURL.appendingPathComponent("library_sections_cache_v1.json")
+    }
+
+    private var searchIndexURL: URL {
+        cachesRootURL.appendingPathComponent("search_index_v1.json")
+    }
+
+    private init() {
+        loadLibrarySectionsCache()
+        loadSearchIndex()
+    }
 
     // MARK: - Discovery & Directory Listing
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
+    func refreshLibraryUserInitiated() async {
+        await Task { @MainActor in
+            await CloudSyncManager.shared.syncIfSignedIn()
+            await self.discoverLibraryRoot(forceRefresh: true)
+        }.value
+    }
 
     func discoverLibraryRoot(forceRefresh: Bool = false) async {
         isLoadingLibrary = true
         libraryError = nil
         defer { isLoadingLibrary = false }
+        let previousByPath = Dictionary(
+            librarySections.map { ($0.folderPath, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         do {
             try await OpenListServerManager.shared.ensureRunning()
             let customFolders = CloudSyncManager.shared.libraryFolders
@@ -108,32 +159,57 @@ final class MediaLibraryStore: ObservableObject {
                 isUsingCustomLibraryFolders = true
                 var sections: [LibraryFolderSection] = []
                 var flatItems: [MediaItem] = []
+                var transientError: String?
                 for folderPath in customFolders {
+                    if Task.isCancelled { return }
                     let norm = CloudSyncManager.normalizeLibraryPath(folderPath)
                     let title = (norm as NSString).lastPathComponent
                     let folderTitle = title.isEmpty ? norm : title
                     do {
                         let entries = try await listDirectory(path: norm, forceRefresh: forceRefresh)
+                        if Task.isCancelled { return }
                         let sorted = sortMediaItems(entries)
-                        sections.append(LibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: sorted, error: nil))
-                        flatItems.append(contentsOf: sorted)
+                        if sorted.isEmpty, let prev = previousByPath[norm], !prev.items.isEmpty, forceRefresh {
+                            // Avoid blanking out previously loaded items if a refresh returned unexpectedly empty
+                            sections.append(prev)
+                            flatItems.append(contentsOf: prev.items)
+                        } else {
+                            sections.append(LibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: sorted, error: nil))
+                            flatItems.append(contentsOf: sorted)
+                        }
                     } catch {
-                        sections.append(LibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: [], error: error.localizedDescription))
+                        if Self.isCancellationError(error) { return }
+                        transientError = error.localizedDescription
+                        if let prev = previousByPath[norm], !prev.items.isEmpty {
+                            sections.append(LibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: prev.items, error: error.localizedDescription))
+                            flatItems.append(contentsOf: prev.items)
+                        } else {
+                            sections.append(LibraryFolderSection(folderPath: norm, folderTitle: folderTitle, items: [], error: error.localizedDescription))
+                        }
                     }
                 }
+                if Task.isCancelled { return }
                 librarySections = sections
                 libraryRootPath = customFolders.first ?? "/"
                 libraryItems = flatItems
+                if flatItems.isEmpty, let transientError {
+                    libraryError = transientError
+                }
+                if !flatItems.isEmpty {
+                    saveLibrarySectionsCache()
+                }
                 return
             }
 
             isUsingCustomLibraryFolders = false
             let rootEntries = try await listDirectory(path: "/", forceRefresh: forceRefresh)
+            if Task.isCancelled { return }
             var chosen = "/"
 
             if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir }) {
                 chosen = quark.path
                 let sub = (try? await listDirectory(path: quark.path, forceRefresh: forceRefresh)) ?? []
+                if Task.isCancelled { return }
                 if let mediaDir = sub.first(where: {
                     $0.isDir && ($0.name.contains("媒体") || $0.name.contains("电影") || $0.name.contains("影视") || $0.name.lowercased().contains("video"))
                 }) {
@@ -143,13 +219,25 @@ final class MediaLibraryStore: ObservableObject {
 
             libraryRootPath = chosen
             let items = try await listDirectory(path: chosen, forceRefresh: forceRefresh)
+            if Task.isCancelled { return }
             let sorted = sortMediaItems(items)
-            libraryItems = sorted
             let last = (chosen as NSString).lastPathComponent
             let title = chosen == "/" ? "默认片源根目录" : (last.isEmpty ? chosen : last)
-            librarySections = [LibraryFolderSection(folderPath: chosen, folderTitle: title, items: sorted, error: nil)]
+            if sorted.isEmpty, let prev = previousByPath[chosen], !prev.items.isEmpty, forceRefresh {
+                libraryItems = prev.items
+                librarySections = [prev]
+            } else {
+                libraryItems = sorted
+                librarySections = [LibraryFolderSection(folderPath: chosen, folderTitle: title, items: sorted, error: nil)]
+                if !sorted.isEmpty {
+                    saveLibrarySectionsCache()
+                }
+            }
         } catch {
-            libraryError = error.localizedDescription
+            if Self.isCancellationError(error) { return }
+            if librarySections.isEmpty {
+                libraryError = error.localizedDescription
+            }
         }
     }
 
@@ -198,6 +286,7 @@ final class MediaLibraryStore: ObservableObject {
             page += 1
         }
         directoryCache[normalized] = all
+        ingestIntoSearchIndex(all)
         return all
     }
 
@@ -209,44 +298,338 @@ final class MediaLibraryStore: ObservableObject {
         }
     }
 
-    // MARK: - Search
+    // MARK: - Persistent Library Cache & Multi-Tier Search
 
-    func search(query: String) async -> [MediaItem] {
+    private func loadLibrarySectionsCache() {
+        guard let data = try? Data(contentsOf: libraryCacheURL),
+              let snap = try? JSONDecoder().decode(LibrarySectionsSnapshot.self, from: data),
+              !snap.sections.isEmpty else {
+            return
+        }
+        libraryRootPath = snap.rootPath
+        isUsingCustomLibraryFolders = snap.usingCustomFolders
+        librarySections = snap.sections
+        libraryItems = snap.sections.flatMap(\.items)
+        ingestIntoSearchIndex(libraryItems)
+    }
+
+    private func saveLibrarySectionsCache() {
+        let snap = LibrarySectionsSnapshot(
+            rootPath: libraryRootPath,
+            usingCustomFolders: isUsingCustomLibraryFolders,
+            sections: librarySections
+        )
+        let url = libraryCacheURL
+        let dir = cachesRootURL
+        Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(snap) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func loadSearchIndex() {
+        guard let data = try? Data(contentsOf: searchIndexURL),
+              let dict = try? JSONDecoder().decode([String: SearchIndexEntry].self, from: data) else {
+            return
+        }
+        searchIndex = dict
+    }
+
+    private func ingestIntoSearchIndex(_ items: [MediaItem]) {
+        guard !items.isEmpty else { return }
+        var changed = false
+        for item in items {
+            let norm = CloudSyncManager.normalizeLibraryPath(item.path)
+            let entry = SearchIndexEntry(path: norm, name: item.name, isDir: item.isDir, size: item.size)
+            if searchIndex[norm] != entry {
+                searchIndex[norm] = entry
+                changed = true
+            }
+        }
+        if changed {
+            scheduleSearchIndexSave()
+        }
+    }
+
+    private func scheduleSearchIndexSave() {
+        searchIndexSaveTask?.cancel()
+        let snapshot = searchIndex
+        let url = searchIndexURL
+        let dir = cachesRootURL
+        searchIndexSaveTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    func warmSearchIndexIfNeeded() {
+        guard !didWarmSearchIndex else { return }
+        didWarmSearchIndex = true
+        indexWarmTask?.cancel()
+        indexWarmTask = Task { [weak self] in
+            guard let self else { return }
+            var roots = CloudSyncManager.shared.libraryFolders.map(CloudSyncManager.normalizeLibraryPath)
+            if roots.isEmpty {
+                roots = [self.libraryRootPath]
+            }
+            var seen = Set(roots)
+            var currentLevel = roots
+            for _ in 0..<2 {
+                guard !Task.isCancelled, !currentLevel.isEmpty else { return }
+                let levelTargets = Array(currentLevel.prefix(24))
+                var nextLevel: [String] = []
+                let chunks = stride(from: 0, to: levelTargets.count, by: 4).map {
+                    Array(levelTargets[$0..<min($0 + 4, levelTargets.count)])
+                }
+                for batch in chunks {
+                    guard !Task.isCancelled else { return }
+                    let collected = await withTaskGroup(of: [MediaItem].self) { group -> [MediaItem] in
+                        for dir in batch {
+                            group.addTask { [weak self] in
+                                guard let self else { return [] }
+                                return (try? await self.listDirectory(path: dir, forceRefresh: false)) ?? []
+                            }
+                        }
+                        var out: [MediaItem] = []
+                        for await res in group { out.append(contentsOf: res) }
+                        return out
+                    }
+                    for item in collected where item.isDir {
+                        let norm = CloudSyncManager.normalizeLibraryPath(item.path)
+                        if !seen.contains(norm) {
+                            seen.insert(norm)
+                            nextLevel.append(norm)
+                        }
+                    }
+                }
+                currentLevel = nextLevel
+            }
+        }
+    }
+
+    private func searchScore(
+        queryLower: String,
+        item: MediaItem,
+        meta: MediaMetadata?
+    ) -> Int {
+        let nameLower = item.name.lowercased()
+        let titleLower = item.displayTitle.lowercased()
+        let pathLower = item.path.lowercased()
+        let metaTitle = (meta?.title ?? "").lowercased()
+        let metaOrig = (meta?.original_title ?? "").lowercased()
+
+        var score = 0
+        if metaTitle == queryLower || titleLower == queryLower || nameLower == queryLower {
+            score = 1000
+        } else if !metaTitle.isEmpty && metaTitle.hasPrefix(queryLower) {
+            score = 880
+        } else if titleLower.hasPrefix(queryLower) || nameLower.hasPrefix(queryLower) {
+            score = 820
+        } else if !metaTitle.isEmpty && metaTitle.contains(queryLower) {
+            score = 720
+        } else if !metaOrig.isEmpty && metaOrig.contains(queryLower) {
+            score = 660
+        } else if titleLower.contains(queryLower) || nameLower.contains(queryLower) {
+            score = 600
+        } else if let cast = meta?.cast, cast.contains(where: { $0.name.lowercased().contains(queryLower) }) {
+            score = 500
+        } else if let director = meta?.director?.lowercased(), director.contains(queryLower) {
+            score = 460
+        } else if let year = meta?.year?.lowercased(), year.contains(queryLower) {
+            score = 420
+        } else if let overview = meta?.overview?.lowercased(), overview.contains(queryLower) {
+            score = 360
+        } else if pathLower.contains(queryLower) {
+            score = 220
+        }
+
+        if score > 0 {
+            if item.isDir { score += 40 }
+            if item.isVideo { score += 25 }
+            if meta?.matched == true { score += 30 }
+        }
+        return score
+    }
+
+    func instantLocalSearch(query: String) -> [MediaItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        let queryLower = trimmed.lowercased()
+        let metaMap = MediaMetadataStore.shared.itemsByPath
 
-        var results: [MediaItem] = []
-        var seenPaths: Set<String> = []
-        var queue: [(path: String, depth: Int)] = CloudSyncManager.shared.libraryFolders.map { ($0, 0) }
-        if !queue.contains(where: { $0.path == libraryRootPath }) {
-            queue.append((libraryRootPath, 0))
+        var scored: [(score: Int, item: MediaItem)] = []
+        var seen: Set<String> = []
+
+        for (normPath, entry) in searchIndex {
+            let item = MediaItem(
+                name: entry.name,
+                path: normPath,
+                size: entry.size,
+                isDir: entry.isDir,
+                modified: "",
+                thumb: ""
+            )
+            let meta = metaMap[normPath]
+            let s = searchScore(queryLower: queryLower, item: item, meta: meta)
+            if s > 0 && seen.insert(normPath).inserted {
+                scored.append((s, item))
+            }
         }
-        if libraryRootPath != "/" && !queue.contains(where: { $0.path == "/" }) {
+
+        // Also match items present only in TMDB metadata cache
+        for (normPath, meta) in metaMap where !seen.contains(normPath) {
+            let name = (normPath as NSString).lastPathComponent
+            let item = MediaItem(
+                name: name.isEmpty ? normPath : name,
+                path: normPath,
+                size: 0,
+                isDir: true,
+                modified: "",
+                thumb: ""
+            )
+            let s = searchScore(queryLower: queryLower, item: item, meta: meta)
+            if s > 0 && seen.insert(normPath).inserted {
+                scored.append((s, item))
+            }
+        }
+
+        scored.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.item.displayTitle.localizedStandardCompare(b.item.displayTitle) == .orderedAscending
+        }
+        return Array(scored.prefix(100).map(\.item))
+    }
+
+    func streamRemoteSearch(
+        query: String,
+        onBatch: @MainActor @escaping ([MediaItem]) -> Void
+    ) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Task.isCancelled else { return }
+        let queryLower = trimmed.lowercased()
+        let metaMap = MediaMetadataStore.shared.itemsByPath
+
+        var collectedByPath: [String: (score: Int, item: MediaItem)] = [:]
+        func mergeAndEmit(_ items: [MediaItem]) {
+            var updated = false
+            for item in items {
+                let norm = CloudSyncManager.normalizeLibraryPath(item.path)
+                let meta = metaMap[norm]
+                let s = max(searchScore(queryLower: queryLower, item: item, meta: meta), 180)
+                if let existing = collectedByPath[norm] {
+                    if s > existing.score {
+                        collectedByPath[norm] = (s, item)
+                        updated = true
+                    }
+                } else {
+                    collectedByPath[norm] = (s, item)
+                    updated = true
+                }
+            }
+            if updated {
+                let sorted = collectedByPath.values
+                    .sorted {
+                        if $0.score != $1.score { return $0.score > $1.score }
+                        return $0.item.displayTitle.localizedStandardCompare($1.item.displayTitle) == .orderedAscending
+                    }
+                    .prefix(120)
+                    .map(\.item)
+                onBatch(Array(sorted))
+            }
+        }
+
+        // Seed with instant local hits
+        mergeAndEmit(instantLocalSearch(query: trimmed))
+
+        // Tier 2a: Try native OpenList /api/fs/search (fast when server index is enabled)
+        if let password = OpenListServerManager.shared.adminPassword(),
+           let client = try? await OpenListClient.connect(session, password: password),
+           !Task.isCancelled {
+            if let serverHits = try? await client.searchFiles(keywords: trimmed, parent: "/", page: 1, perPage: 60),
+               !serverHits.isEmpty,
+               !Task.isCancelled {
+                ingestIntoSearchIndex(serverHits)
+                mergeAndEmit(serverHits)
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+
+        // Tier 2b: Bounded concurrent BFS (6 workers, max 40 dirs prioritized from library roots)
+        var queue: [(path: String, depth: Int)] = CloudSyncManager.shared.libraryFolders.map {
+            (CloudSyncManager.normalizeLibraryPath($0), 0)
+        }
+        let normRoot = CloudSyncManager.normalizeLibraryPath(libraryRootPath)
+        if !queue.contains(where: { $0.path == normRoot }) {
+            queue.append((normRoot, 0))
+        }
+        if normRoot != "/" && !queue.contains(where: { $0.path == "/" }) {
             queue.append(("/", 0))
         }
-        var visitedDirs = 0
-        let maxDirs = 80
 
-        while !queue.isEmpty && visitedDirs < maxDirs && results.count < 80 {
-            let (dir, depth) = queue.removeFirst()
-            visitedDirs += 1
-            guard let items = try? await listDirectory(path: dir, forceRefresh: false) else { continue }
-            for item in items {
-                let matched = item.name.localizedCaseInsensitiveContains(trimmed) || item.displayTitle.localizedCaseInsensitiveContains(trimmed)
-                if matched && !seenPaths.contains(item.path) {
-                    seenPaths.insert(item.path)
-                    results.append(item)
+        var visitedDirs: Set<String> = []
+        let maxDirs = 40
+        let concurrency = 6
+
+        while !queue.isEmpty && visitedDirs.count < maxDirs && !Task.isCancelled {
+            var batch: [(path: String, depth: Int)] = []
+            while batch.count < concurrency && !queue.isEmpty && (visitedDirs.count + batch.count) < maxDirs {
+                let candidate = queue.removeFirst()
+                if visitedDirs.insert(candidate.path).inserted {
+                    batch.append(candidate)
                 }
-                if item.isDir && depth < 3 {
-                    if matched {
-                        queue.insert((item.path, depth + 1), at: 0)
-                    } else {
-                        queue.append((item.path, depth + 1))
+            }
+            guard !batch.isEmpty else { break }
+
+            let responses = await withTaskGroup(of: (Int, [MediaItem]).self) { group -> [(Int, [MediaItem])] in
+                for node in batch {
+                    group.addTask { [weak self] in
+                        guard let self, !Task.isCancelled else { return (node.depth, []) }
+                        let items = (try? await self.listDirectory(path: node.path, forceRefresh: false)) ?? []
+                        return (node.depth, items)
+                    }
+                }
+                var out: [(Int, [MediaItem])] = []
+                for await pair in group { out.append(pair) }
+                return out
+            }
+
+            guard !Task.isCancelled else { return }
+            var matchedNow: [MediaItem] = []
+            for (depth, items) in responses {
+                for item in items {
+                    let norm = CloudSyncManager.normalizeLibraryPath(item.path)
+                    let s = searchScore(queryLower: queryLower, item: item, meta: metaMap[norm])
+                    if s > 0 {
+                        matchedNow.append(item)
+                    }
+                    if item.isDir && depth < 3 && !visitedDirs.contains(norm) {
+                        if s > 0 {
+                            queue.insert((norm, depth + 1), at: 0)
+                        } else {
+                            queue.append((norm, depth + 1))
+                        }
                     }
                 }
             }
+            if !matchedNow.isEmpty {
+                mergeAndEmit(matchedNow)
+            }
         }
-        return results
+    }
+
+    func search(query: String) async -> [MediaItem] {
+        var latest: [MediaItem] = []
+        await streamRemoteSearch(query: query) { batch in
+            latest = batch
+        }
+        return latest
     }
 
     // MARK: - Playback
@@ -322,17 +705,24 @@ final class MediaLibraryStore: ObservableObject {
     // MARK: - Native Cloud Drive Storage Management
 
     private func withLocalRecovery<T>(_ operation: (String) async throws -> T) async throws -> T {
+        try Task.checkCancellation()
         try await OpenListServerManager.shared.ensureRunning()
         do {
             let token = try await adminToken()
             return try await operation(token)
         } catch {
+            if Self.isCancellationError(error) {
+                throw error
+            }
             cachedAdminToken = nil
+            try Task.checkCancellation()
             if await OpenListServerManager.shared.ping() {
                 try await OpenListServerManager.shared.ensureRunning()
             } else {
+                try Task.checkCancellation()
                 try await OpenListServerManager.shared.ensureRunning(forceRestart: true)
             }
+            try Task.checkCancellation()
             let freshToken = try await adminToken()
             return try await operation(freshToken)
         }

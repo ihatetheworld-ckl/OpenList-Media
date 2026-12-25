@@ -110,14 +110,55 @@ final class MPVPlayerState: ObservableObject {
     }
 }
 
+private final class MPVMetalHostView: UIView {
+    override class var layerClass: AnyClass { MetalLayer.self }
+
+    var metalLayer: MetalLayer {
+        layer as! MetalLayer
+    }
+
+    var onLayout: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        isOpaque = true
+        clipsToBounds = true
+        contentMode = .scaleToFill
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onLayout?()
+    }
+}
+
 final class MPVMetalViewController: UIViewController {
     private static var fontsRegistered = false
 
-    private var metalLayer = MetalLayer()
+    private let metalHostView = MPVMetalHostView()
+    private var metalLayer: MetalLayer!
     private var mpv: OpaquePointer?
     private var localProxy: LocalPlaybackProxy?
     private let queue = DispatchQueue(label: "com.openlist.mpv.queue", qos: .userInitiated)
     private var isDestroyed = false
+    private var isPausedRaw = false
+    private var isFillScreenRaw = false
+    private var isVideoSuspendedForBackground = false
+    private var wasPlayingBeforeBackground = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var lastSyncedDrawableSize: CGSize = .zero
+    private var lastSyncedScale: CGFloat = 0
 
     let item: PlaybackItem
     let state: MPVPlayerState
@@ -150,15 +191,27 @@ final class MPVMetalViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        view.clipsToBounds = true
 
         Self.registerBundledFontsIfNeeded()
         configureAudioSession()
 
-        metalLayer.frame = view.bounds
-        metalLayer.contentsScale = UIScreen.main.nativeScale
-        metalLayer.framebufferOnly = true
-        metalLayer.backgroundColor = UIColor.black.cgColor
-        view.layer.addSublayer(metalLayer)
+        metalHostView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(metalHostView)
+        NSLayoutConstraint.activate([
+            metalHostView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            metalHostView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            metalHostView.topAnchor.constraint(equalTo: view.topAnchor),
+            metalHostView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        metalLayer = metalHostView.metalLayer
+        metalHostView.onLayout = { [weak self] in
+            self?.syncMetalDrawableSize()
+        }
+
+        view.layoutIfNeeded()
+        syncMetalDrawableSize()
+        registerLifecycleObservers()
 
         Task { @MainActor [weak self] in
             self?.state.controller = self
@@ -171,10 +224,120 @@ final class MPVMetalViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        syncMetalDrawableSize()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            guard let self else { return }
+            self.view.layoutIfNeeded()
+            self.syncMetalDrawableSize(explicitSize: size)
+        }, completion: { [weak self] _ in
+            guard let self else { return }
+            self.view.layoutIfNeeded()
+            self.syncMetalDrawableSize()
+            self.nudgeVideoRedraw()
+        })
+    }
+
+    private func syncMetalDrawableSize(explicitSize: CGSize? = nil) {
+        guard let metalLayer else { return }
+        let targetSize = explicitSize ?? metalHostView.bounds.size
+        guard targetSize.width.isFinite && targetSize.height.isFinite,
+              targetSize.width > 1 && targetSize.height > 1 else {
+            return
+        }
+        let scale = view.window?.windowScene?.screen.nativeScale
+            ?? view.window?.screen.nativeScale
+            ?? UIScreen.main.nativeScale
+        let pixelSize = CGSize(
+            width: max(2, (targetSize.width * scale).rounded()),
+            height: max(2, (targetSize.height * scale).rounded())
+        )
+        guard pixelSize != lastSyncedDrawableSize || scale != lastSyncedScale else { return }
+        lastSyncedDrawableSize = pixelSize
+        lastSyncedScale = scale
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.frame = view.bounds
+        metalLayer.contentsScale = scale
+        metalLayer.drawableSize = pixelSize
         CATransaction.commit()
+    }
+
+    private func nudgeVideoRedraw() {
+        let fill = isFillScreenRaw
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            mpv_set_property_string(handle, "panscan", fill ? "1.0" : "0.0")
+        }
+    }
+
+    private func registerLifecycleObservers() {
+        let nc = NotificationCenter.default
+        let bg = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleDidEnterBackground()
+        }
+        let willFg = nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleWillEnterForeground()
+        }
+        let active = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleDidBecomeActive()
+        }
+        lifecycleObservers = [bg, willFg, active]
+    }
+
+    private func removeLifecycleObservers() {
+        let nc = NotificationCenter.default
+        for observer in lifecycleObservers {
+            nc.removeObserver(observer)
+        }
+        lifecycleObservers.removeAll()
+    }
+
+    private func handleDidEnterBackground() {
+        guard !isVideoSuspendedForBackground else { return }
+        isVideoSuspendedForBackground = true
+        wasPlayingBeforeBackground = !isPausedRaw
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            mpv_set_property_string(handle, "pause", "yes")
+            mpv_set_property_string(handle, "vid", "no")
+        }
+    }
+
+    private func handleWillEnterForeground() {
+        view.layoutIfNeeded()
+        syncMetalDrawableSize()
+        if UIApplication.shared.applicationState == .active {
+            resumeVideoAfterForegroundIfNeeded()
+        }
+    }
+
+    private func handleDidBecomeActive() {
+        resumeVideoAfterForegroundIfNeeded()
+    }
+
+    private func resumeVideoAfterForegroundIfNeeded() {
+        guard isVideoSuspendedForBackground else { return }
+        isVideoSuspendedForBackground = false
+        let shouldResume = wasPlayingBeforeBackground
+        let fill = isFillScreenRaw
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            self.view.layoutIfNeeded()
+            self.lastSyncedDrawableSize = .zero
+            self.syncMetalDrawableSize()
+            self.queue.async { [weak self] in
+                guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+                mpv_set_property_string(handle, "vid", "auto")
+                mpv_set_property_string(handle, "panscan", fill ? "1.0" : "0.0")
+                if shouldResume {
+                    mpv_set_property_string(handle, "pause", "no")
+                }
+            }
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -405,6 +568,7 @@ final class MPVMetalViewController: UIViewController {
     }
 
     func setAspectFill(_ fill: Bool) {
+        isFillScreenRaw = fill
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDestroyed else { return }
             mpv_set_property_string(handle, "panscan", fill ? "1.0" : "0.0")
@@ -412,8 +576,14 @@ final class MPVMetalViewController: UIViewController {
     }
 
     func teardown() {
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
+            removeLifecycleObservers()
             UIApplication.shared.isIdleTimerDisabled = false
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.removeLifecycleObservers()
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
         }
         let proxyToStop = localProxy
         localProxy = nil
@@ -506,11 +676,12 @@ final class MPVMetalViewController: UIViewController {
         switch name {
         case "pause":
             let paused = UnsafePointer<Int32>(OpaquePointer(data)).pointee != 0
+            isPausedRaw = paused
             let pos = latestPos
             let dur = latestDuration
             DispatchQueue.main.async {
                 self.state.isPaused = paused
-                if paused && dur > 30 && pos >= 3 {
+                if paused && dur > 30 && pos >= 3 && !self.isVideoSuspendedForBackground {
                     self.state.onProgressUpdate?(pos, dur, true)
                 }
             }

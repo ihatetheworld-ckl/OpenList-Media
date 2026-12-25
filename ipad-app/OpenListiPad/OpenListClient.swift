@@ -40,6 +40,23 @@ struct OpenListDirectoryPage: Decodable {
     let total: Int
 }
 
+struct OpenListSearchEntry: Decodable {
+    let parent: String?
+    let name: String
+    let isDir: Bool
+    let size: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case parent, name, size
+        case isDir = "is_dir"
+    }
+}
+
+struct OpenListSearchPage: Decodable {
+    let content: [OpenListSearchEntry]?
+    let total: Int?
+}
+
 struct ExternalSubtitleTrack: Identifiable, Equatable, Hashable {
     let id = UUID()
     let originalName: String
@@ -114,6 +131,45 @@ struct OpenListClient {
 
     func file(at path: String) async throws -> OpenListFileDetails {
         try await Self.post(session, "fs/get", body: ["path": path], token: token)
+    }
+
+    func searchFiles(
+        keywords: String,
+        parent: String = "/",
+        page: Int = 1,
+        perPage: Int = 60
+    ) async throws -> [MediaItem] {
+        let pageData: OpenListSearchPage = try await Self.post(
+            session,
+            "fs/search",
+            body: [
+                "parent": parent,
+                "keywords": keywords,
+                "scope": 0,
+                "page": page,
+                "per_page": perPage,
+            ],
+            token: token
+        )
+        return (pageData.content ?? []).map { entry in
+            let rawParent = entry.parent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "/"
+            let normalizedParent: String
+            if rawParent.isEmpty || rawParent == "/" {
+                normalizedParent = ""
+            } else {
+                let withSlash = rawParent.hasPrefix("/") ? rawParent : "/" + rawParent
+                normalizedParent = withSlash.hasSuffix("/") ? String(withSlash.dropLast()) : withSlash
+            }
+            let fullPath = normalizedParent + "/" + entry.name
+            return MediaItem(
+                name: entry.name,
+                path: fullPath,
+                size: entry.size ?? 0,
+                isDir: entry.isDir,
+                modified: "",
+                thumb: ""
+            )
+        }
     }
 
     func originalURL(for path: String, details: OpenListFileDetails) -> URL {

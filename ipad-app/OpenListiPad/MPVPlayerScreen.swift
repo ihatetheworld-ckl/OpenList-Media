@@ -3,27 +3,231 @@ import MediaPlayer
 import SwiftUI
 import UIKit
 
-private enum DragMode {
+private enum GesturePanMode {
     case horizontalSeek
     case brightness
     case volume
+    case ignored
 }
 
-private struct HiddenVolumeController: UIViewRepresentable {
-    let onSliderReady: (UISlider) -> Void
+/// Manages system volume mutations WITHOUT placing a visible MPVolumeView in the key window,
+/// so iOS preserves and renders its native system volume HUD.
+@MainActor
+private final class SystemVolumeBridge: ObservableObject {
+    private let volumeView: MPVolumeView = {
+        let view = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+        view.showsVolumeSlider = true
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        return view
+    }()
 
-    func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
-        view.alpha = 0.01
-        if let slider = view.subviews.compactMap({ $0 as? UISlider }).first {
-            DispatchQueue.main.async { onSliderReady(slider) }
+    private var slider: UISlider? {
+        volumeView.subviews.compactMap { $0 as? UISlider }.first
+    }
+
+    func currentVolume() -> Float {
+        AVAudioSession.sharedInstance().outputVolume
+    }
+
+    func setVolume(_ value: Float) {
+        let clamped = max(0.0, min(1.0, value))
+        if let s = slider {
+            s.setValue(clamped, animated: false)
+            s.sendActions(for: .valueChanged)
         }
+    }
+}
+
+private struct PlayerGestureOverlay: UIViewRepresentable {
+    let onSingleTap: () -> Void
+    let onDoubleTap: (CGPoint, CGFloat) -> Void
+    let onLongPressBegan: () -> Void
+    let onLongPressEnded: () -> Void
+    let onSeekChanged: (Double) -> Void
+    let onSeekEnded: () -> Void
+    let onBrightnessChanged: (Double) -> Void
+    let onBrightnessEnded: () -> Void
+    let onVolumeDragBegan: () -> Float
+    let onVolumeChanged: (Float) -> Void
+    let onVolumeEnded: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = false
+
+        let coord = context.coordinator
+
+        let doubleTap = UITapGestureRecognizer(target: coord, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = coord
+
+        let singleTap = UITapGestureRecognizer(target: coord, action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        singleTap.delegate = coord
+
+        let longPress = UILongPressGestureRecognizer(target: coord, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.35
+        longPress.allowableMovement = 20
+        longPress.delegate = coord
+
+        let pan = UIPanGestureRecognizer(target: coord, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = coord
+
+        coord.longPressRecognizer = longPress
+        coord.panRecognizer = pan
+
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(singleTap)
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(pan)
+
         return view
     }
 
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {
-        if let slider = uiView.subviews.compactMap({ $0 as? UISlider }).first {
-            DispatchQueue.main.async { onSliderReady(slider) }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: PlayerGestureOverlay
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
+        weak var panRecognizer: UIPanGestureRecognizer?
+
+        private var panMode: GesturePanMode?
+        private var panStartLocation: CGPoint = .zero
+        private var dragStartBrightness: Double = 0.5
+        private var dragStartVolume: Float = 0.5
+        private var isLongPressActive = false
+
+        init(parent: PlayerGestureOverlay) {
+            self.parent = parent
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === longPressRecognizer, let pan = panRecognizer {
+                if pan.state == .began || pan.state == .changed { return false }
+            }
+            if gestureRecognizer === panRecognizer && isLongPressActive {
+                return false
+            }
+            return true
+        }
+
+        @objc func handleSingleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended else { return }
+            parent.onSingleTap()
+        }
+
+        @objc func handleDoubleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended, let view = gr.view else { return }
+            parent.onDoubleTap(gr.location(in: view), max(view.bounds.width, 1))
+        }
+
+        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+            switch gr.state {
+            case .began:
+                guard panMode == nil else { return }
+                isLongPressActive = true
+                let generator = UIImpactFeedbackGenerator(style: .medium)
+                generator.impactOccurred()
+                parent.onLongPressBegan()
+            case .ended, .cancelled, .failed:
+                if isLongPressActive {
+                    isLongPressActive = false
+                    parent.onLongPressEnded()
+                }
+            default:
+                break
+            }
+        }
+
+        @objc func handlePan(_ gr: UIPanGestureRecognizer) {
+            guard let view = gr.view else { return }
+            let bounds = view.bounds
+            let translation = gr.translation(in: view)
+
+            switch gr.state {
+            case .began:
+                panMode = nil
+                panStartLocation = gr.location(in: view)
+            case .changed:
+                if panMode == nil {
+                    let dx = abs(translation.x)
+                    let dy = abs(translation.y)
+                    guard max(dx, dy) >= 10 else { return }
+
+                    if dx > dy {
+                        panMode = .horizontalSeek
+                    } else {
+                        let isLandscape = bounds.width > bounds.height
+                        let inEdgeZone = panStartLocation.y < 36 || panStartLocation.y > bounds.height - 36
+                        if !isLandscape || inEdgeZone {
+                            panMode = .ignored
+                            return
+                        }
+                        if panStartLocation.x < bounds.width * 0.5 {
+                            panMode = .brightness
+                            dragStartBrightness = Double(
+                                view.window?.windowScene?.screen.brightness ?? UIScreen.main.brightness
+                            )
+                        } else {
+                            panMode = .volume
+                            dragStartVolume = parent.onVolumeDragBegan()
+                        }
+                    }
+                }
+
+                switch panMode {
+                case .horizontalSeek:
+                    let span = max(Double(bounds.width), 200.0)
+                    let deltaSeconds = (Double(translation.x) / span) * 180.0
+                    parent.onSeekChanged(deltaSeconds)
+                case .brightness:
+                    let span = max(Double(bounds.height) * 0.65, 160.0)
+                    let next = max(0.0, min(1.0, dragStartBrightness + Double(-translation.y) / span))
+                    if let screen = view.window?.windowScene?.screen {
+                        screen.brightness = CGFloat(next)
+                    } else {
+                        UIScreen.main.brightness = CGFloat(next)
+                    }
+                    parent.onBrightnessChanged(next)
+                case .volume:
+                    let span = max(Double(bounds.height) * 0.65, 160.0)
+                    let next = Float(max(0.0, min(1.0, Double(dragStartVolume) + Double(-translation.y) / span)))
+                    parent.onVolumeChanged(next)
+                case .ignored, .none:
+                    break
+                }
+            case .ended, .cancelled, .failed:
+                switch panMode {
+                case .horizontalSeek:
+                    parent.onSeekEnded()
+                case .brightness:
+                    parent.onBrightnessEnded()
+                case .volume:
+                    parent.onVolumeEnded()
+                case .ignored, .none:
+                    break
+                }
+                panMode = nil
+            default:
+                break
+            }
         }
     }
 }
@@ -34,89 +238,152 @@ struct MPVPlayerScreen: View {
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @StateObject private var state = MPVPlayerState()
+    @StateObject private var volumeBridge = SystemVolumeBridge()
     @State private var showControls = true
     @State private var isScrubbing = false
     @State private var scrubTime: Double = 0
+    @State private var seekStartTime: Double = 0
     @State private var hideTask: Task<Void, Never>?
     @State private var resumeToastText: String?
     @State private var gestureHintText: String?
-    @State private var dragMode: DragMode?
-    @State private var dragStartValue: Double = 0
-    @State private var volumeSlider: UISlider?
+    @State private var hudIconName: String?
+    @State private var hudProgress: Double?
+    @State private var isLongPressBoosting = false
+    @State private var preBoostSpeed: Double = 1.0
+    @State private var activeBoostSpeed: Double = 2.0
     @State private var showCastSheet = false
     @State private var wasPausedBeforeCast = false
+    @State private var didDismiss = false
 
     private let speeds: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var isCompact: Bool { hSizeClass == .compact }
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                Color.black.ignoresSafeArea()
+        ZStack {
+            Color.black.ignoresSafeArea()
 
-                HiddenVolumeController { slider in
-                    volumeSlider = slider
-                }
-                .frame(width: 1, height: 1)
-                .allowsHitTesting(false)
+            MPVMetalView(item: item, state: state)
+                .ignoresSafeArea()
 
-                MPVMetalView(item: item, state: state)
-                    .ignoresSafeArea()
-
-                // Dedicated gesture layer for taps, double-tap seek, horizontal scrub, brightness/volume
-                Color.clear
-                    .contentShape(Rectangle())
-                    .ignoresSafeArea()
-                    .gesture(
-                        SpatialTapGesture(count: 2)
-                            .onEnded { value in
-                                handleDoubleTap(at: value.location, width: max(proxy.size.width, 1))
-                            }
-                    )
-                    .simultaneousGesture(
-                        SpatialTapGesture(count: 1)
-                            .onEnded { _ in
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showControls.toggle()
-                                }
-                                scheduleAutoHide()
-                            }
-                    )
-                    .gesture(
-                        DragGesture(minimumDistance: 18)
-                            .onChanged { value in
-                                handleDragChanged(value, size: proxy.size)
-                            }
-                            .onEnded { value in
-                                handleDragEnded(value, size: proxy.size)
-                            }
-                    )
-
-                if state.isBuffering && state.errorMessage == nil {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .progressViewStyle(.circular)
-                            .tint(.white)
-                            .scaleEffect(1.3)
-                        Text(state.formattedSpeed.map { "正在缓冲原画视频流… (\($0))" } ?? "正在缓冲原画视频流…")
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.9))
+            // Coordinated UIKit gesture layer: single tap, double tap, long-press 2x boost, seek & landscape brightness/volume
+            PlayerGestureOverlay(
+                onSingleTap: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls.toggle()
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 14)
-                    .background(.ultraThinMaterial.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
-                    .allowsHitTesting(false)
+                    scheduleAutoHide()
+                },
+                onDoubleTap: { location, width in
+                    handleDoubleTap(at: location, width: width)
+                },
+                onLongPressBegan: {
+                    startLongPressBoost()
+                },
+                onLongPressEnded: {
+                    endLongPressBoost()
+                },
+                onSeekChanged: { deltaSeconds in
+                    if !isScrubbing {
+                        isScrubbing = true
+                        seekStartTime = state.currentTime
+                        hideTask?.cancel()
+                    }
+                    let target = max(0, min(max(state.duration, 1), seekStartTime + deltaSeconds))
+                    scrubTime = target
+                    hudIconName = nil
+                    hudProgress = nil
+                    gestureHintText = "\(formatTime(target)) / \(formatTime(state.duration))"
+                },
+                onSeekEnded: {
+                    state.seek(to: scrubTime)
+                    isScrubbing = false
+                    clearHintSoon()
+                },
+                onBrightnessChanged: { level in
+                    hudIconName = "sun.max.fill"
+                    hudProgress = level
+                    gestureHintText = "亮度 \(Int((level * 100).rounded()))%"
+                },
+                onBrightnessEnded: {
+                    clearHintSoon()
+                },
+                onVolumeDragBegan: {
+                    volumeBridge.currentVolume()
+                },
+                onVolumeChanged: { next in
+                    volumeBridge.setVolume(next)
+                    hudIconName = next <= 0.001 ? "speaker.slash.fill" : (next < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.3.fill")
+                    hudProgress = Double(next)
+                    gestureHintText = "音量 \(Int((next * 100).rounded()))%"
+                },
+                onVolumeEnded: {
+                    clearHintSoon()
                 }
+            )
+            .ignoresSafeArea()
 
-                if let hint = gestureHintText {
-                    Text(hint)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.black.opacity(0.72), in: Capsule())
-                        .allowsHitTesting(false)
+            if isLongPressBoosting {
+                VStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "forward.fill")
+                            .font(.caption.weight(.bold))
+                        Text("\(String(format: "%.2g×", activeBoostSpeed)) 倍速播放中")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(.black.opacity(0.72), in: Capsule())
+                    .padding(.top, 22)
+                    Spacer()
                 }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            if state.isBuffering && state.errorMessage == nil {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                        .scaleEffect(1.3)
+                    Text(state.formattedSpeed.map { "正在缓冲原画视频流… (\($0))" } ?? "正在缓冲原画视频流…")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+                .background(.ultraThinMaterial.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
+                .allowsHitTesting(false)
+            }
+
+            if let hint = gestureHintText {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if let icon = hudIconName {
+                            Image(systemName: icon)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Text(hint)
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                    }
+                    if let progress = hudProgress {
+                        GeometryReader { bar in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(.white.opacity(0.28))
+                                Capsule().fill(.white)
+                                    .frame(width: max(0, bar.size.width * min(1, max(0, progress))))
+                            }
+                        }
+                        .frame(width: 128, height: 5)
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, hudProgress == nil ? 10 : 12)
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: hudProgress == nil ? 22 : 16))
+                .allowsHitTesting(false)
+            }
 
                 if let toast = resumeToastText {
                     VStack {
@@ -142,8 +409,7 @@ struct MPVPlayerScreen: View {
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                         Button("返回文件列表") {
-                            state.shutdown()
-                            onDismiss()
+                            dismissPlayer()
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -156,10 +422,11 @@ struct MPVPlayerScreen: View {
                     controlsOverlay
                         .transition(.opacity)
                 }
-            }
         }
         .statusBarHidden(!showControls)
         .onAppear {
+            didDismiss = false
+            AppOrientationManager.shared.allowPlayerRotations()
             state.onProgressUpdate = { pos, dur, pushNow in
                 CloudSyncManager.shared.recordPlaybackProgress(
                     path: item.videoPath,
@@ -179,9 +446,14 @@ struct MPVPlayerScreen: View {
             }
             scheduleAutoHide()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            endLongPressBoost()
+        }
         .onDisappear {
+            endLongPressBoost()
             hideTask?.cancel()
             state.shutdown()
+            AppOrientationManager.shared.lockToDefaultPortrait()
         }
         .sheet(isPresented: $showCastSheet) {
             CastControlSheet(item: item, initialTime: state.currentTime) { latestCastTime in
@@ -197,13 +469,22 @@ struct MPVPlayerScreen: View {
         }
     }
 
+    private func dismissPlayer() {
+        guard !didDismiss else { return }
+        didDismiss = true
+        endLongPressBoost()
+        hideTask?.cancel()
+        state.shutdown()
+        AppOrientationManager.shared.lockToDefaultPortrait()
+        onDismiss()
+    }
+
     private var controlsOverlay: some View {
         VStack(spacing: 0) {
             // Top bar
             HStack(spacing: isCompact ? 8 : 14) {
                 Button {
-                    state.shutdown()
-                    onDismiss()
+                    dismissPlayer()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: isCompact ? 15 : 18, weight: .semibold))
@@ -521,6 +802,21 @@ struct MPVPlayerScreen: View {
 
     // MARK: - Touch Gestures & Orientation
 
+    private func startLongPressBoost() {
+        guard !isLongPressBoosting else { return }
+        preBoostSpeed = state.playbackSpeed
+        let boost = preBoostSpeed >= 2.0 ? 3.0 : 2.0
+        activeBoostSpeed = boost
+        isLongPressBoosting = true
+        state.setSpeed(boost)
+    }
+
+    private func endLongPressBoost() {
+        guard isLongPressBoosting else { return }
+        isLongPressBoosting = false
+        state.setSpeed(preBoostSpeed)
+    }
+
     private func handleDoubleTap(at location: CGPoint, width: CGFloat) {
         let ratio = location.x / width
         if ratio < 0.35 {
@@ -535,65 +831,32 @@ struct MPVPlayerScreen: View {
         }
     }
 
-    private func handleDragChanged(_ value: DragGesture.Value, size: CGSize) {
-        if dragMode == nil {
-            let dx = abs(value.translation.width)
-            let dy = abs(value.translation.height)
-            if dx > dy {
-                dragMode = .horizontalSeek
-                dragStartValue = state.currentTime
-                isScrubbing = true
-            } else if value.startLocation.x < size.width * 0.5 {
-                dragMode = .brightness
-                dragStartValue = Double(UIScreen.main.brightness)
-            } else {
-                dragMode = .volume
-                dragStartValue = Double(volumeSlider?.value ?? AVAudioSession.sharedInstance().outputVolume)
-            }
-        }
-
-        switch dragMode {
-        case .horizontalSeek:
-            let span = max(size.width, 200)
-            let delta = (Double(value.translation.width) / Double(span)) * 180.0
-            let target = max(0, min(max(state.duration, 1), dragStartValue + delta))
-            scrubTime = target
-            gestureHintText = "\(formatTime(target)) / \(formatTime(state.duration))"
-        case .brightness:
-            let span = max(size.height * 0.6, 160)
-            let delta = Double(-value.translation.height) / Double(span)
-            let next = max(0.0, min(1.0, dragStartValue + delta))
-            UIScreen.main.brightness = CGFloat(next)
-            gestureHintText = "亮度 \(Int(next * 100))%"
-        case .volume:
-            let span = max(size.height * 0.6, 160)
-            let delta = Double(-value.translation.height) / Double(span)
-            let next = Float(max(0.0, min(1.0, dragStartValue + delta)))
-            volumeSlider?.setValue(next, animated: false)
-            gestureHintText = "音量 \(Int(next * 100))%"
-        case .none:
-            break
-        }
-    }
-
-    private func handleDragEnded(_ value: DragGesture.Value, size: CGSize) {
-        if dragMode == .horizontalSeek {
-            state.seek(to: scrubTime)
-        }
-        isScrubbing = false
-        dragMode = nil
+    private func clearHintSoon() {
+        let current = gestureHintText
         Task {
             try? await Task.sleep(nanoseconds: 700_000_000)
-            await MainActor.run { gestureHintText = nil }
+            await MainActor.run {
+                if gestureHintText == current {
+                    gestureHintText = nil
+                    hudIconName = nil
+                    hudProgress = nil
+                }
+            }
         }
     }
 
     private func showHint(_ text: String) {
+        hudIconName = nil
+        hudProgress = nil
         gestureHintText = text
         Task {
             try? await Task.sleep(nanoseconds: 900_000_000)
             await MainActor.run {
-                if gestureHintText == text { gestureHintText = nil }
+                if gestureHintText == text {
+                    gestureHintText = nil
+                    hudIconName = nil
+                    hudProgress = nil
+                }
             }
         }
     }

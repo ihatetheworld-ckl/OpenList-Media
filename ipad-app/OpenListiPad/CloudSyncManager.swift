@@ -85,6 +85,7 @@ private struct LocalSyncState: Codable {
     var knownMounts: [String] = []
     var deletedMounts: [String: Int] = [:]
     var playbackProgress: [String: PlaybackProgressEntry] = [:]
+    var deletedPlaybackProgress: [String: Int] = [:]
     var lastSyncTime: Int?
     var libraryFolders: [String] = []
     var libraryFoldersUpdatedAt: Int = 0
@@ -99,6 +100,7 @@ private struct LocalSyncState: Codable {
         knownMounts = try c.decodeIfPresent([String].self, forKey: .knownMounts) ?? []
         deletedMounts = try c.decodeIfPresent([String: Int].self, forKey: .deletedMounts) ?? [:]
         playbackProgress = try c.decodeIfPresent([String: PlaybackProgressEntry].self, forKey: .playbackProgress) ?? [:]
+        deletedPlaybackProgress = try c.decodeIfPresent([String: Int].self, forKey: .deletedPlaybackProgress) ?? [:]
         lastSyncTime = try c.decodeIfPresent(Int.self, forKey: .lastSyncTime)
         libraryFolders = try c.decodeIfPresent([String].self, forKey: .libraryFolders) ?? []
         libraryFoldersUpdatedAt = try c.decodeIfPresent(Int.self, forKey: .libraryFoldersUpdatedAt) ?? 0
@@ -169,6 +171,13 @@ final class CloudSyncManager: ObservableObject {
     var allPlaybackProgressSorted: [(path: String, entry: PlaybackProgressEntry)] {
         playbackProgress
             .filter { $0.value.position >= 3 && $0.value.duration > 30 }
+            .sorted { $0.value.updated_at > $1.value.updated_at }
+            .map { (path: $0.key, entry: $0.value) }
+    }
+
+    var allHistoryEntriesSorted: [(path: String, entry: PlaybackProgressEntry)] {
+        playbackProgress
+            .filter { $0.value.duration > 30 }
             .sorted { $0.value.updated_at > $1.value.updated_at }
             .map { (path: $0.key, entry: $0.value) }
     }
@@ -366,6 +375,11 @@ final class CloudSyncManager: ObservableObject {
             localState.mediaOverridesUpdatedAt = max(localState.mediaOverridesUpdatedAt, ts)
             mediaOverrides = decodedOverrides
         }
+        if let decodedDeleted = Self.decodeDeletedProgressJSON(settings["deleted_playback_progress"]) {
+            for (path, ts) in decodedDeleted {
+                localState.deletedPlaybackProgress[path] = max(localState.deletedPlaybackProgress[path] ?? 0, ts)
+            }
+        }
     }
 
     private func injectLocalLibrarySettings(into settings: inout [String: String]) {
@@ -377,6 +391,23 @@ final class CloudSyncManager: ObservableObject {
             settings["media_overrides"] = Self.encodeMediaOverridesJSON(localState.mediaOverrides)
             settings["media_overrides_ts"] = "\(localState.mediaOverridesUpdatedAt)"
         }
+        if !localState.deletedPlaybackProgress.isEmpty {
+            settings["deleted_playback_progress"] = Self.encodeDeletedProgressJSON(localState.deletedPlaybackProgress)
+        }
+    }
+
+    private static func encodeDeletedProgressJSON(_ map: [String: Int]) -> String {
+        guard let data = try? JSONEncoder().encode(map),
+              let str = String(data: data, encoding: .utf8) else { return "{}" }
+        return str
+    }
+
+    private static func decodeDeletedProgressJSON(_ raw: String?) -> [String: Int]? {
+        guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
+              let dict = try? JSONDecoder().decode([String: Int].self, from: data) else {
+            return nil
+        }
+        return dict
     }
 
     func setMediaOverride(path: String, mediaType: String, tmdbId: Int) {
@@ -427,6 +458,7 @@ final class CloudSyncManager: ObservableObject {
         let now = Int(Date().timeIntervalSince1970)
         // If near completion (>=96% or last 30s), reset saved position to 0 while recording completion timestamp.
         let storedPos = (duration - position < 30) ? 0 : position
+        localState.deletedPlaybackProgress.removeValue(forKey: path)
         localState.playbackProgress[path] = PlaybackProgressEntry(
             position: storedPos,
             duration: duration,
@@ -437,6 +469,39 @@ final class CloudSyncManager: ObservableObject {
         savePersistedState()
 
         if pushImmediately && isSignedIn {
+            progressSyncTask?.cancel()
+            progressSyncTask = Task { [weak self] in
+                try? await self?.syncNow(mode: .merge)
+            }
+        }
+    }
+
+    func removePlaybackProgress(path: String) {
+        guard !path.isEmpty else { return }
+        let now = Int(Date().timeIntervalSince1970)
+        localState.playbackProgress.removeValue(forKey: path)
+        localState.deletedPlaybackProgress[path] = now
+        playbackProgress = localState.playbackProgress
+        savePersistedState()
+
+        if isSignedIn {
+            progressSyncTask?.cancel()
+            progressSyncTask = Task { [weak self] in
+                try? await self?.syncNow(mode: .merge)
+            }
+        }
+    }
+
+    func clearAllPlaybackProgress() {
+        let now = Int(Date().timeIntervalSince1970)
+        for path in localState.playbackProgress.keys {
+            localState.deletedPlaybackProgress[path] = now
+        }
+        localState.playbackProgress.removeAll()
+        playbackProgress = [:]
+        savePersistedState()
+
+        if isSignedIn {
             progressSyncTask?.cancel()
             progressSyncTask = Task { [weak self] in
                 try? await self?.syncNow(mode: .merge)
@@ -744,7 +809,13 @@ final class CloudSyncManager: ObservableObject {
             mergedSettings["media_overrides_ts"] = "\(localState.mediaOverridesUpdatedAt)"
         }
 
-        // Merge playback progress keeping newer updated_at
+        // Merge playback progress keeping newer updated_at and respecting tombstones
+        var mergedDeletedProgress = localState.deletedPlaybackProgress
+        if let remoteDeleted = Self.decodeDeletedProgressJSON(remote.settings["deleted_playback_progress"]) {
+            for (path, ts) in remoteDeleted {
+                mergedDeletedProgress[path] = max(mergedDeletedProgress[path] ?? 0, ts)
+            }
+        }
         var mergedProgress = localProgress
         for (path, entry) in remote.playback_progress {
             guard entry.duration > 0 else { continue }
@@ -755,6 +826,21 @@ final class CloudSyncManager: ObservableObject {
             } else {
                 mergedProgress[path] = entry
             }
+        }
+        for (path, delTs) in Array(mergedDeletedProgress) {
+            if let entry = mergedProgress[path] {
+                if entry.updated_at <= delTs {
+                    mergedProgress.removeValue(forKey: path)
+                } else {
+                    mergedDeletedProgress.removeValue(forKey: path)
+                }
+            }
+        }
+        localState.deletedPlaybackProgress = mergedDeletedProgress
+        if !mergedDeletedProgress.isEmpty {
+            mergedSettings["deleted_playback_progress"] = Self.encodeDeletedProgressJSON(mergedDeletedProgress)
+        } else {
+            mergedSettings.removeValue(forKey: "deleted_playback_progress")
         }
 
         return SyncPayload(

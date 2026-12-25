@@ -2,10 +2,33 @@ import QuartzCore
 import UIKit
 
 final class MetalLayer: CAMetalLayer {
-    // Workaround for MoltenVK setting drawableSize to 1x1 during presentation.
+    override init() {
+        super.init()
+        configureDefaults()
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+        configureDefaults()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureDefaults()
+    }
+
+    private func configureDefaults() {
+        isOpaque = true
+        framebufferOnly = true
+        presentsWithTransaction = false
+        backgroundColor = UIColor.black.cgColor
+    }
+
+    // Workaround for MoltenVK setting drawableSize to 1x1 or invalid zero/NaN during transitions.
     override var drawableSize: CGSize {
         get { super.drawableSize }
         set {
+            guard newValue.width.isFinite && newValue.height.isFinite else { return }
             if Int(newValue.width) > 1 && Int(newValue.height) > 1 {
                 super.drawableSize = newValue
             }

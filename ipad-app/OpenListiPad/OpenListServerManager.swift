@@ -53,11 +53,12 @@ final class OpenListServerManager: ObservableObject {
 
     private let fm = FileManager.default
     private let session: URLSession = OpenListConstants.makeLocalLoopbackSession(
-        requestTimeout: 5,
-        resourceTimeout: 15
+        requestTimeout: 0.6,
+        resourceTimeout: 2.0
     )
     private var startTask: Task<Void, Error>?
     private var hasStartedOnce = false
+    private let lastConfigDirKey = "openlist.lastConfiguredDataDir"
 
     var appSupportRoot: URL {
         let base = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -85,14 +86,28 @@ final class OpenListServerManager: ObservableObject {
         return nil
     }
 
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
     func ensureRunning(forceRestart: Bool = false) async throws {
+        try Task.checkCancellation()
         if !forceRestart {
-            if await ping() {
-                isReady = true
-                startupError = nil
+            if isReady && OpenListIsRunning() != 0 {
                 return
             }
+            if hasStartedOnce || OpenListIsRunning() != 0 {
+                if await ping() {
+                    isReady = true
+                    startupError = nil
+                    return
+                }
+            }
         }
+        try Task.checkCancellation()
         if let existing = startTask {
             try await existing.value
             if !forceRestart {
@@ -102,15 +117,18 @@ final class OpenListServerManager: ObservableObject {
                 return
             }
         }
+        try Task.checkCancellation()
         let task = Task { @MainActor in
-            if !forceRestart {
+            let running = hasStartedOnce || OpenListIsRunning() != 0
+            if !forceRestart && running {
                 if await ping() {
                     isReady = true
                     startupError = nil
                     return
                 }
             }
-            if hasStartedOnce || OpenListIsRunning() != 0 {
+            try Task.checkCancellation()
+            if running {
                 statusMessage = "正在恢复本地媒体引擎…"
                 await withCheckedContinuation { continuation in
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -118,7 +136,7 @@ final class OpenListServerManager: ObservableObject {
                         continuation.resume()
                     }
                 }
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 120_000_000)
             }
 
             statusMessage = "正在准备 OpenList 已有数据…"
@@ -140,14 +158,24 @@ final class OpenListServerManager: ObservableObject {
             }
             hasStartedOnce = true
 
-            for _ in 0..<80 {
+            for attempt in 0..<120 {
                 if await ping() {
                     isReady = true
                     startupError = nil
                     statusMessage = "OpenList 已就绪"
                     return
                 }
-                try? await Task.sleep(nanoseconds: 150_000_000)
+                let delayMs: UInt64
+                if attempt < 10 {
+                    delayMs = 20
+                } else if attempt < 25 {
+                    delayMs = 40
+                } else if attempt < 50 {
+                    delayMs = 80
+                } else {
+                    delayMs = 150
+                }
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
             throw OpenListError("本地 OpenList 服务在 127.0.0.1:5244 启动超时。")
         }
@@ -156,14 +184,16 @@ final class OpenListServerManager: ObservableObject {
         do {
             try await task.value
         } catch {
-            startupError = error.localizedDescription
+            if !Self.isCancellation(error) {
+                startupError = error.localizedDescription
+            }
             throw error
         }
     }
 
     func ping() async -> Bool {
         let url = OpenListConstants.origin.appendingPathComponent("ping")
-        var req = URLRequest(url: url, timeoutInterval: 1.0)
+        var req = URLRequest(url: url, timeoutInterval: 0.6)
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         guard let (data, response) = try? await session.data(for: req),
               (response as? HTTPURLResponse)?.statusCode == 200 else {
@@ -213,6 +243,9 @@ final class OpenListServerManager: ObservableObject {
     private func rewriteConfigPathsForCurrentContainer() throws {
         let configURL = dataDirectory.appendingPathComponent("config.json")
         guard fm.fileExists(atPath: configURL.path) else { return }
+        if UserDefaults.standard.string(forKey: lastConfigDirKey) == dataDirectory.path {
+            return
+        }
         let raw = try Data(contentsOf: configURL)
         guard var json = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else { return }
 
@@ -241,6 +274,7 @@ final class OpenListServerManager: ObservableObject {
 
         let updated = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
         try updated.write(to: configURL, options: .atomic)
+        UserDefaults.standard.set(dataDirectory.path, forKey: lastConfigDirKey)
     }
 
     private func readKeychainPassword() -> String? {

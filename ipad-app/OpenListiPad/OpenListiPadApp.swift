@@ -1,10 +1,68 @@
 import SwiftUI
+import UIKit
+
+@MainActor
+final class AppOrientationManager {
+    static let shared = AppOrientationManager()
+
+    private(set) var allowedMask: UIInterfaceOrientationMask =
+        UIDevice.current.userInterfaceIdiom == .phone ? .portrait : .all
+
+    private init() {}
+
+    func allowPlayerRotations() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        allowedMask = [.portrait, .landscapeLeft, .landscapeRight]
+        notifySupportedOrientationsChanged()
+    }
+
+    func lockToDefaultPortrait() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        allowedMask = .portrait
+        notifySupportedOrientationsChanged()
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+        }
+    }
+
+    private func notifySupportedOrientationsChanged() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                var vc = window.rootViewController
+                while let current = vc {
+                    current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    vc = current.presentedViewController
+                }
+            }
+        }
+    }
+}
+
+final class OpenListAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        MainActor.assumeIsolated {
+            AppOrientationManager.shared.allowedMask
+        }
+    }
+}
 
 @main
 struct OpenListiPadApp: App {
+    @UIApplicationDelegateAdaptor(OpenListAppDelegate.self) private var appDelegate
     @StateObject private var server = OpenListServerManager.shared
     @StateObject private var store = MediaLibraryStore.shared
     @StateObject private var sync = CloudSyncManager.shared
+
+    init() {
+        Task {
+            try? await OpenListServerManager.shared.ensureRunning()
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -22,10 +80,11 @@ struct AppBootstrapRootView: View {
     @ObservedObject var sync: CloudSyncManager
 
     @Environment(\.scenePhase) private var scenePhase
+    @State private var didKickStartup = false
 
     var body: some View {
-        Group {
-            if server.isReady {
+        ZStack(alignment: .top) {
+            if server.isReady || !store.librarySections.isEmpty {
                 MainMediaRootView(store: store, sync: sync)
             } else if let error = server.startupError {
                 VStack(spacing: 16) {
@@ -55,22 +114,41 @@ struct AppBootstrapRootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+
+            if !server.isReady && !store.librarySections.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("内核启动中…")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.top, 8)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
         .task {
+            guard !didKickStartup else { return }
+            didKickStartup = true
             await startupAndSync()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active && server.isReady {
                 Task {
                     try? await server.ensureRunning()
-                    await sync.syncIfSignedIn()
-                    await store.loadStorages(silentIfCached: true)
+                    async let syncTask: Void = sync.syncIfSignedIn()
+                    async let storageTask: Void = store.loadStorages(silentIfCached: true)
+                    _ = await (syncTask, storageTask)
                 }
             }
         }
         .fullScreenCover(item: $store.activePlayback) { item in
             MPVPlayerScreen(item: item) {
                 store.activePlayback = nil
+                AppOrientationManager.shared.lockToDefaultPortrait()
                 Task { await sync.syncIfSignedIn() }
             }
         }
@@ -79,9 +157,19 @@ struct AppBootstrapRootView: View {
     private func startupAndSync() async {
         do {
             try await server.ensureRunning()
-            await sync.syncIfSignedIn()
-            await store.discoverLibraryRoot()
-            await store.loadStorages()
+            let initialFolders = sync.libraryFolders
+            async let libTask: Void = store.discoverLibraryRoot()
+            async let storageTask: Void = store.loadStorages(silentIfCached: true)
+            let syncHandle = Task {
+                await sync.syncIfSignedIn()
+            }
+            _ = await (libTask, storageTask)
+            store.warmSearchIndexIfNeeded()
+            await syncHandle.value
+            if sync.libraryFolders != initialFolders {
+                await store.discoverLibraryRoot()
+                store.warmSearchIndexIfNeeded()
+            }
         } catch {}
     }
 }

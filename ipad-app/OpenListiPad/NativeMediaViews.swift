@@ -3,6 +3,7 @@ import SwiftUI
 
 enum AppTab: Hashable {
     case library
+    case history
     case files
     case account
     case search
@@ -23,6 +24,7 @@ struct MainMediaRootView: View {
 
     @State private var selectedTab: AppTab = .library
     @State private var libraryPath = NavigationPath()
+    @State private var historyPath = NavigationPath()
     @State private var filesPath = NavigationPath()
     @State private var searchPath = NavigationPath()
     @State private var accountPath = NavigationPath()
@@ -52,6 +54,17 @@ struct MainMediaRootView: View {
                 Tab("媒体库", systemImage: "film.stack", value: AppTab.library) {
                     NavigationStack(path: $libraryPath) {
                         LibraryTabView(store: store, sync: sync)
+                            .navigationDestination(for: FolderDestination.self) { dest in
+                                DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                            }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
+                    }
+                }
+                Tab("历史", systemImage: "clock.arrow.circlepath", value: AppTab.history) {
+                    NavigationStack(path: $historyPath) {
+                        HistoryTabView(store: store, sync: sync)
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
@@ -103,6 +116,17 @@ struct MainMediaRootView: View {
                             }
                     }
                 }
+                Tab("历史", systemImage: "clock.arrow.circlepath", value: AppTab.history) {
+                    NavigationStack(path: $historyPath) {
+                        HistoryTabView(store: store, sync: sync)
+                            .navigationDestination(for: FolderDestination.self) { dest in
+                                DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                            }
+                            .navigationDestination(for: MediaDetailDestination.self) { dest in
+                                MediaDetailView(item: dest.item, store: store, sync: sync)
+                            }
+                    }
+                }
                 Tab("文件", systemImage: "folder", value: AppTab.files) {
                     NavigationStack(path: $filesPath) {
                         DirectoryBrowserView(title: "全部文件", path: "/", store: store)
@@ -145,6 +169,18 @@ struct MainMediaRootView: View {
                 }
                 .tabItem { Label("媒体库", systemImage: "film.stack") }
                 .tag(AppTab.library)
+
+                NavigationStack(path: $historyPath) {
+                    HistoryTabView(store: store, sync: sync)
+                        .navigationDestination(for: FolderDestination.self) { dest in
+                            DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
+                        }
+                        .navigationDestination(for: MediaDetailDestination.self) { dest in
+                            MediaDetailView(item: dest.item, store: store, sync: sync)
+                        }
+                }
+                .tabItem { Label("历史", systemImage: "clock.arrow.circlepath") }
+                .tag(AppTab.history)
 
                 NavigationStack(path: $filesPath) {
                     DirectoryBrowserView(title: "全部文件", path: "/", store: store)
@@ -227,11 +263,6 @@ struct LibraryTabView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                let history = sync.allPlaybackProgressSorted
-                if !history.isEmpty {
-                    continueWatchingSection(history)
-                }
-
                 if store.librarySections.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -304,15 +335,18 @@ struct LibraryTabView: View {
                             .padding(.horizontal)
 
                             if let secErr = section.error {
-                                Text("读取失败：\(secErr)")
+                                Text("刷新失败：\(secErr)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal)
-                            } else if section.items.isEmpty {
-                                Text("该收藏文件夹暂无内容")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal)
+                            }
+                            if section.items.isEmpty {
+                                if section.error == nil {
+                                    Text("该收藏文件夹暂无内容")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal)
+                                }
                             } else {
                                 LazyVGrid(columns: columns, spacing: 16) {
                                     ForEach(section.items) { item in
@@ -359,8 +393,7 @@ struct LibraryTabView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("媒体库")
         .refreshable {
-            await sync.syncIfSignedIn()
-            await store.discoverLibraryRoot(forceRefresh: true)
+            await store.refreshLibraryUserInitiated()
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -431,30 +464,6 @@ struct LibraryTabView: View {
         }
         .buttonStyle(.plain)
     }
-
-    private func continueWatchingSection(_ history: [(path: String, entry: PlaybackProgressEntry)]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("继续观看")
-                .font(.title3.bold())
-                .padding(.horizontal)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(history, id: \.path) { item in
-                        let parentDir = (item.path as NSString).deletingLastPathComponent
-                        let meta = metaStore.metadata(for: item.path) ?? metaStore.metadata(for: parentDir)
-                        Button {
-                            store.playVideo(at: item.path)
-                        } label: {
-                            ContinueWatchingCard(path: item.path, entry: item.entry, metadata: meta)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal)
-            }
-        }
-    }
 }
 
 struct CachedRemoteImage<Placeholder: View>: View {
@@ -485,7 +494,188 @@ struct CachedRemoteImage<Placeholder: View>: View {
     }
 }
 
-private struct ContinueWatchingCard: View {
+// MARK: - 1.5 播放历史
+
+private enum HistoryFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case inProgress = "未看完"
+    case completed = "已看完"
+
+    var id: String { rawValue }
+}
+
+private struct HistoryGroup: Identifiable {
+    let id: String
+    let title: String
+    let items: [(path: String, entry: PlaybackProgressEntry)]
+}
+
+struct HistoryTabView: View {
+    @ObservedObject var store: MediaLibraryStore
+    @ObservedObject var sync: CloudSyncManager
+    @ObservedObject private var metaStore = MediaMetadataStore.shared
+
+    @State private var filter: HistoryFilter = .all
+    @State private var showClearConfirm = false
+
+    private var filteredEntries: [(path: String, entry: PlaybackProgressEntry)] {
+        sync.allHistoryEntriesSorted.filter { _, entry in
+            let ratio = entry.duration > 0 ? (entry.position / entry.duration) : 0
+            let isDone = entry.position <= 0 || ratio >= 0.95
+            switch filter {
+            case .all:
+                return true
+            case .inProgress:
+                return !isDone
+            case .completed:
+                return isDone
+            }
+        }
+    }
+
+    private var groupedEntries: [HistoryGroup] {
+        let cal = Calendar.current
+        let now = Date()
+        var today: [(path: String, entry: PlaybackProgressEntry)] = []
+        var yesterday: [(path: String, entry: PlaybackProgressEntry)] = []
+        var week: [(path: String, entry: PlaybackProgressEntry)] = []
+        var earlier: [(path: String, entry: PlaybackProgressEntry)] = []
+
+        for pair in filteredEntries {
+            let date = Date(timeIntervalSince1970: TimeInterval(pair.entry.updated_at))
+            if cal.isDateInToday(date) {
+                today.append(pair)
+            } else if cal.isDateInYesterday(date) {
+                yesterday.append(pair)
+            } else if let diff = cal.dateComponents([.day], from: date, to: now).day, diff < 7 {
+                week.append(pair)
+            } else {
+                earlier.append(pair)
+            }
+        }
+
+        var groups: [HistoryGroup] = []
+        if !today.isEmpty { groups.append(HistoryGroup(id: "today", title: "今天", items: today)) }
+        if !yesterday.isEmpty { groups.append(HistoryGroup(id: "yesterday", title: "昨天", items: yesterday)) }
+        if !week.isEmpty { groups.append(HistoryGroup(id: "week", title: "最近 7 天", items: week)) }
+        if !earlier.isEmpty { groups.append(HistoryGroup(id: "earlier", title: "更早", items: earlier)) }
+        return groups
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Picker("筛选", selection: $filter) {
+                    ForEach(HistoryFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                .listRowBackground(Color.clear)
+            }
+
+            if groupedEntries.isEmpty {
+                Section {
+                    EmptyStateLabel(
+                        title: filter == .all ? "暂无观看历史" : "该分类下暂无记录",
+                        systemImage: "clock.arrow.circlepath",
+                        subtitle: sync.isSignedIn ? "播放影片后将自动记录并多端同步" : "登录后可同步各设备的播放进度"
+                    )
+                    .listRowBackground(Color.clear)
+                }
+            } else {
+                ForEach(groupedEntries) { group in
+                    Section(group.title) {
+                        ForEach(group.items, id: \.path) { item in
+                            let parentDir = (item.path as NSString).deletingLastPathComponent
+                            let meta = metaStore.metadata(for: item.path) ?? metaStore.metadata(for: parentDir)
+                            Button {
+                                store.playVideo(at: item.path)
+                            } label: {
+                                HistoryRowCard(path: item.path, entry: item.entry, metadata: meta)
+                            }
+                            .buttonStyle(.plain)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    sync.removePlaybackProgress(path: item.path)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                            .contextMenu {
+                                Button {
+                                    store.playVideo(at: item.path)
+                                } label: {
+                                    Label(isCompleted(item.entry) ? "重新播放" : "继续播放", systemImage: "play.fill")
+                                }
+                                if !parentDir.isEmpty && parentDir != "/" {
+                                    let parentName = (parentDir as NSString).lastPathComponent
+                                    NavigationLink(value: MediaDetailDestination(item: MediaItem(
+                                        name: parentName,
+                                        path: parentDir,
+                                        size: 0,
+                                        isDir: true,
+                                        modified: "",
+                                        thumb: ""
+                                    ))) {
+                                        Label("查看详情", systemImage: "info.circle")
+                                    }
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    sync.removePlaybackProgress(path: item.path)
+                                } label: {
+                                    Label("删除记录", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("历史")
+        .refreshable {
+            await Task { @MainActor in
+                await sync.syncIfSignedIn()
+            }.value
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        Task { await sync.syncIfSignedIn() }
+                    } label: {
+                        Label("立即同步云端", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Button(role: .destructive) {
+                        showClearConfirm = true
+                    } label: {
+                        Label("清空全部历史", systemImage: "trash")
+                    }
+                    .disabled(sync.allHistoryEntriesSorted.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .confirmationDialog("确定清空全部播放历史吗？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button("清空全部", role: .destructive) {
+                sync.clearAllPlaybackProgress()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("清空后将同步删除云端记录。")
+        }
+    }
+
+    private func isCompleted(_ entry: PlaybackProgressEntry) -> Bool {
+        entry.position <= 0 || (entry.duration > 0 && entry.position / entry.duration >= 0.95)
+    }
+}
+
+private struct HistoryRowCard: View {
     let path: String
     let entry: PlaybackProgressEntry
     let metadata: MediaMetadata?
@@ -494,69 +684,93 @@ private struct ContinueWatchingCard: View {
         (path as NSString).lastPathComponent
     }
 
-    private var cleanName: String {
-        if let m = metadata, m.matched, let t = m.title, !t.isEmpty { return t }
+    private var cleanTitle: String {
+        if let m = metadata, m.matched, let t = m.title, !t.isEmpty {
+            return t
+        }
         return MediaItem(name: fileName, path: path, size: 0, isDir: false, modified: "", thumb: "").displayTitle
     }
 
+    private var episodeSubtitle: String? {
+        guard let m = metadata, m.matched, let t = m.title, !t.isEmpty else { return nil }
+        let fileDisplay = MediaItem(name: fileName, path: path, size: 0, isDir: false, modified: "", thumb: "").displayTitle
+        if fileDisplay.lowercased() == t.lowercased() { return nil }
+        return fileDisplay
+    }
+
+    private var isCompleted: Bool {
+        entry.position <= 0 || (entry.duration > 0 && entry.position / entry.duration >= 0.95)
+    }
+
     private var progressRatio: Double {
+        if isCompleted { return 1.0 }
         guard entry.duration > 0 else { return 0 }
         return min(max(entry.position / entry.duration, 0), 1)
     }
 
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            CachedRemoteImage(relativePath: metadata?.backdrop_path ?? metadata?.poster_path, contentMode: .fill) {
-                LinearGradient(
-                    colors: [Color(red: 0.16, green: 0.22, blue: 0.36), Color(red: 0.08, green: 0.11, blue: 0.20)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-            .frame(width: 236, height: 134)
-            .clipped()
-            .overlay(
-                LinearGradient(
-                    colors: [.black.opacity(0.15), .black.opacity(0.84)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+    private var statusText: String {
+        if isCompleted { return "已看完" }
+        let remaining = max(0, entry.duration - entry.position)
+        let percent = Int((progressRatio * 100).rounded())
+        return "\(percent)% · 剩余 \(formatDuration(remaining))"
+    }
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Text(entry.device)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.85))
+    private var relativeTimeText: String {
+        let date = Date(timeIntervalSince1970: TimeInterval(entry.updated_at))
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans")
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack(alignment: .bottomTrailing) {
+                CachedRemoteImage(relativePath: metadata?.backdrop_path ?? metadata?.poster_path, contentMode: .fill) {
+                    LinearGradient(
+                        colors: [Color(red: 0.16, green: 0.22, blue: 0.36), Color(red: 0.08, green: 0.11, blue: 0.20)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+                .frame(width: 112, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                Image(systemName: isCompleted ? "checkmark.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(isCompleted ? Color.green : Color.white)
+                    .shadow(radius: 2)
+                    .padding(5)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(cleanTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+
+                if let sub = episodeSubtitle {
+                    Text(sub)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(.black.opacity(0.45), in: Capsule())
                 }
 
-                Spacer(minLength: 0)
-
-                Text(cleanName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-
                 ProgressView(value: progressRatio)
-                    .tint(Color.accentColor)
+                    .tint(isCompleted ? .green : .accentColor)
 
-                Text("\(formatDuration(entry.position)) / \(formatDuration(entry.duration))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.85))
+                HStack(spacing: 6) {
+                    Text(statusText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(isCompleted ? .green : .secondary)
+                    Spacer(minLength: 4)
+                    Text("\(entry.device) · \(relativeTimeText)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
             }
-            .padding(12)
         }
-        .frame(width: 236, height: 134)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.vertical, 4)
     }
 
     private func formatDuration(_ sec: Double) -> String {
@@ -1499,7 +1713,9 @@ struct DirectoryBrowserView: View {
             await load(force: false)
         }
         .refreshable {
-            await load(force: true)
+            await Task { @MainActor in
+                await load(force: true)
+            }.value
         }
     }
 
@@ -1592,69 +1808,266 @@ private struct DirectoryRow: View {
 
 // MARK: - 3. 搜索
 
+private enum SearchResultFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case media = "影视"
+    case files = "文件"
+
+    var id: String { rawValue }
+}
+
 struct SearchTabView: View {
     @ObservedObject var store: MediaLibraryStore
+    @ObservedObject private var metaStore = MediaMetadataStore.shared
     @Binding var query: String
 
     @State private var results: [MediaItem] = []
-    @State private var isSearching = false
+    @State private var isRemoteSearching = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var filter: SearchResultFilter = .all
+    @State private var recentQueries: [String] = UserDefaults.standard.stringArray(forKey: "openlist.recentSearches") ?? []
+
+    private let recentKey = "openlist.recentSearches"
+
+    private var filteredResults: [MediaItem] {
+        switch filter {
+        case .all:
+            return results
+        case .media:
+            return results.filter { item in
+                let meta = metaStore.metadata(for: item.path)
+                return item.isVideo || (meta?.matched == true) || item.isDir
+            }
+        case .files:
+            return results.filter { !$0.isDir }
+        }
+    }
 
     var body: some View {
         List {
-            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                EmptyStateLabel(
-                    title: "搜索媒体库",
-                    systemImage: "magnifyingglass",
-                    subtitle: "输入影片名称或文件夹关键字，直接原画播放"
-                )
-            } else if isSearching && results.isEmpty {
-                HStack {
-                    Spacer()
-                    ProgressView("正在搜索…")
-                    Spacer()
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !recentQueries.isEmpty {
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(recentQueries, id: \.self) { recent in
+                                    Button {
+                                        query = recent
+                                    } label: {
+                                        Text(recent)
+                                            .font(.caption.weight(.medium))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        .listRowBackground(Color.clear)
+                    } header: {
+                        HStack {
+                            Text("最近搜索")
+                            Spacer()
+                            Button("清空") {
+                                recentQueries = []
+                                UserDefaults.standard.removeObject(forKey: recentKey)
+                            }
+                            .font(.caption)
+                        }
+                    }
                 }
-                .padding(.vertical, 30)
-            } else if results.isEmpty {
-                EmptyStateLabel(title: "未找到结果", systemImage: "magnifyingglass", subtitle: "没有匹配「\(query)」的影片或文件")
+
+                EmptyStateLabel(
+                    title: "秒搜媒体库",
+                    systemImage: "magnifyingglass",
+                    subtitle: "支持片名、中文译名、演员、年份与文件名即时检索"
+                )
+                .listRowBackground(Color.clear)
             } else {
-                ForEach(results) { item in
-                    if item.isDir {
-                        NavigationLink(value: FolderDestination(title: item.displayTitle, path: item.path)) {
-                            DirectoryRow(item: item)
+                if !results.isEmpty {
+                    Section {
+                        Picker("类型", selection: $filter) {
+                            ForEach(SearchResultFilter.allCases) { f in
+                                Text(f.rawValue).tag(f)
+                            }
                         }
-                    } else {
-                        Button {
-                            if item.isVideo { store.playVideo(at: item.path) }
-                        } label: {
-                            DirectoryRow(item: item)
+                        .pickerStyle(.segmented)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        .listRowBackground(Color.clear)
+                    }
+                }
+
+                if filteredResults.isEmpty && isRemoteSearching {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在检索网盘与索引…")
+                        Spacer()
+                    }
+                    .padding(.vertical, 30)
+                    .listRowBackground(Color.clear)
+                } else if filteredResults.isEmpty {
+                    EmptyStateLabel(
+                        title: "未找到结果",
+                        systemImage: "magnifyingglass",
+                        subtitle: "没有匹配「\(trimmed)」的影片或文件"
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    ForEach(filteredResults) { item in
+                        let meta = metaStore.metadata(for: item.path)
+                        if item.isDir {
+                            if meta?.matched == true {
+                                NavigationLink(value: MediaDetailDestination(item: item)) {
+                                    SearchResultRow(item: item, metadata: meta)
+                                }
+                            } else {
+                                NavigationLink(value: FolderDestination(title: item.displayTitle, path: item.path)) {
+                                    SearchResultRow(item: item, metadata: meta)
+                                }
+                            }
+                        } else {
+                            Button {
+                                saveRecentQuery(trimmed)
+                                if item.isVideo { store.playVideo(at: item.path) }
+                            } label: {
+                                SearchResultRow(item: item, metadata: meta)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                    }
+
+                    if isRemoteSearching {
+                        HStack(spacing: 8) {
+                            Spacer()
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在深度检索网盘…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .listRowBackground(Color.clear)
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("搜索")
-        .searchable(text: $query, prompt: "搜索 4K 影片、剧集或文件")
+        .searchable(text: $query, prompt: "搜索片名、演员、年份或文件")
+        .onSubmit(of: .search) {
+            saveRecentQuery(query)
+        }
         .onChange(of: query) { newValue in
-            searchTask?.cancel()
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                results = []
-                isSearching = false
-                return
+            runSearch(for: newValue)
+        }
+    }
+
+    private func runSearch(for rawValue: String) {
+        searchTask?.cancel()
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            results = []
+            isRemoteSearching = false
+            return
+        }
+
+        // Tier 1: instant local index + TMDB metadata search (<10ms)
+        let localHits = store.instantLocalSearch(query: trimmed)
+        results = localHits
+        isRemoteSearching = true
+
+        // Tier 2: debounced native /api/fs/search + bounded concurrent BFS streaming
+        searchTask = Task {
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+            await store.streamRemoteSearch(query: trimmed) { batch in
+                guard !Task.isCancelled else { return }
+                results = batch
             }
-            isSearching = true
-            searchTask = Task {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard !Task.isCancelled else { return }
-                let found = await store.search(query: trimmed)
-                guard !Task.isCancelled else { return }
-                results = found
-                isSearching = false
+            guard !Task.isCancelled else { return }
+            isRemoteSearching = false
+        }
+    }
+
+    private func saveRecentQuery(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var updated = recentQueries.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        updated.insert(trimmed, at: 0)
+        recentQueries = Array(updated.prefix(10))
+        UserDefaults.standard.set(recentQueries, forKey: recentKey)
+    }
+}
+
+private struct SearchResultRow: View {
+    let item: MediaItem
+    let metadata: MediaMetadata?
+
+    private var parentPath: String {
+        let p = (item.path as NSString).deletingLastPathComponent
+        return p.isEmpty ? "/" : p
+    }
+
+    private var displayTitle: String {
+        if let m = metadata, m.matched, let t = m.title, !t.isEmpty { return t }
+        return item.displayTitle
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let poster = metadata?.poster_path, !poster.isEmpty {
+                CachedRemoteImage(relativePath: poster, contentMode: .fill) {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(.tertiarySystemFill))
+                }
+                .frame(width: 42, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                Image(systemName: item.isDir ? "folder.fill" : (item.isVideo ? "film" : "doc"))
+                    .font(.system(size: 20))
+                    .foregroundStyle(item.isDir ? Color.accentColor : Color.secondary)
+                    .frame(width: 42, height: 42)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+
+                HStack(spacing: 6) {
+                    if let year = metadata?.year, !year.isEmpty {
+                        Text(year)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let rating = metadata?.displayRating {
+                        HStack(spacing: 2) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.yellow)
+                            Text(rating)
+                                .font(.caption2.weight(.semibold))
+                        }
+                    }
+                    if !item.isDir && item.size > 0 {
+                        Text(item.formattedSize)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text(parentPath)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
         }
+        .padding(.vertical, 2)
     }
 }
 
@@ -1873,8 +2286,10 @@ struct AccountAndStorageTabView: View {
             await sync.refreshDevices()
         }
         .refreshable {
-            await store.loadStorages()
-            await sync.refreshDevices()
+            await Task { @MainActor in
+                await store.loadStorages()
+                await sync.refreshDevices()
+            }.value
         }
         .sheet(isPresented: $showSyncSheet) {
             SyncSettingsView(sync: sync) {

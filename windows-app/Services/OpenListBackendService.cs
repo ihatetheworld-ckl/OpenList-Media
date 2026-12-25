@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -167,17 +168,18 @@ public sealed class OpenListBackendService
 
     public async Task<bool> EnsureRunningAsync()
     {
-        if (await IsHealthyAsync())
+        if (await IsPortOpenFastAsync(80) && await IsPingHealthyAsync(450))
         {
             IsReady = true;
             LastError = null;
+            _ = Task.Run(() => { try { return GetAdminTokenAsync(); } catch { return Task.FromResult(""); } });
             return true;
         }
 
         await _startLock.WaitAsync();
         try
         {
-            if (await IsHealthyAsync())
+            if (await IsPortOpenFastAsync(80) && await IsPingHealthyAsync(450))
             {
                 IsReady = true;
                 LastError = null;
@@ -210,13 +212,15 @@ public sealed class OpenListBackendService
                 _backendProcess.BeginErrorReadLine();
             }
 
-            for (int i = 0; i < 40; i++)
+            for (int i = 0; i < 65; i++)
             {
-                await Task.Delay(350);
-                if (await IsHealthyAsync())
+                int delayMs = i < 10 ? 30 : (i < 25 ? 60 : 120);
+                await Task.Delay(delayMs);
+                if (await IsPingHealthyAsync(400))
                 {
                     IsReady = true;
                     LastError = null;
+                    _ = Task.Run(() => { try { return GetAdminTokenAsync(); } catch { return Task.FromResult(""); } });
                     return true;
                 }
             }
@@ -232,6 +236,35 @@ public sealed class OpenListBackendService
         finally
         {
             _startLock.Release();
+        }
+    }
+
+    private static async Task<bool> IsPortOpenFastAsync(int timeoutMs = 80)
+    {
+        try
+        {
+            using var client = new TcpClient();
+            using var cts = new CancellationTokenSource(timeoutMs);
+            await client.ConnectAsync("127.0.0.1", 5244, cts.Token);
+            return client.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> IsPingHealthyAsync(int timeoutMs = 400)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(timeoutMs);
+            using var resp = await _http.GetAsync($"{Origin}/ping", cts.Token);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
         }
     }
 

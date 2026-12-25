@@ -66,8 +66,12 @@ function escHtml(s) {
 }
 
 async function refreshStatus() {
-  state.status = await api("/api/win/status");
-  state.metaCache = await api("/api/win/meta/cache");
+  const [st, mc] = await Promise.all([
+    api("/api/win/status"),
+    api("/api/win/meta/cache")
+  ]);
+  state.status = st;
+  state.metaCache = mc;
 
   const pill = $("#backendStatusPill");
   const txt = $("#backendStatusText");
@@ -753,15 +757,20 @@ $("#btnSwitchLocal").onclick = async () => {
 $("#castScrubber").onchange = (e) => sendCastCtrl({ action: "seek", seconds: Number(e.target.value) });
 $("#castVolSlider").onchange = (e) => sendCastCtrl({ action: "volume", volume: Number(e.target.value) });
 
+let bootTries = 0;
 async function boot() {
   try {
     await refreshStatus();
     await render();
     if (!state.status.backendReady) {
-      setTimeout(boot, 1500);
+      bootTries++;
+      setTimeout(boot, bootTries < 30 ? 150 : 400);
+    } else {
+      bootTries = 0;
     }
   } catch {
-    setTimeout(boot, 1200);
+    bootTries++;
+    setTimeout(boot, bootTries < 20 ? 150 : 500);
   }
 }
 boot();

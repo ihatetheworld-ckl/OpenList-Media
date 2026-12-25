@@ -24,6 +24,7 @@ public partial class App : Application
         Paths.EnsureDirectories();
 
         Backend = new OpenListBackendService(Paths);
+        var backendStartTask = Task.Run(() => Backend.EnsureRunningAsync());
         CloudSync = new CloudSyncService(Paths, Backend);
         Subtitles = new SubtitleNormalizerService(Paths, Backend);
         Player = new MpvPlayerService(Paths, Backend, Subtitles, CloudSync);
@@ -34,7 +35,7 @@ public partial class App : Application
         BridgeServer.Start();
         _ = Task.Run(async () =>
         {
-            await Backend.EnsureRunningAsync();
+            await backendStartTask;
             await CloudSync.SyncIfSignedInAsync();
         });
     }
