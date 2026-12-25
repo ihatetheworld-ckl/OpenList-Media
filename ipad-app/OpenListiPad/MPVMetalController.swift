@@ -37,6 +37,38 @@ struct MPVTrack: Identifiable, Hashable {
     }
 }
 
+enum MediaAspectFillPreferenceStore {
+    private static let mapKey = "openlist.mediaAspectFillPrefs"
+    private static let orderKey = "openlist.mediaAspectFillOrder"
+    private static let maxEntries = 500
+
+    static func preferredFillScreen(for videoPath: String) -> Bool {
+        let key = videoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty,
+              let dict = UserDefaults.standard.dictionary(forKey: mapKey) as? [String: Bool] else {
+            return false
+        }
+        return dict[key] ?? false
+    }
+
+    static func saveFillScreen(_ fill: Bool, for videoPath: String) {
+        let key = videoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        var dict = (defaults.dictionary(forKey: mapKey) as? [String: Bool]) ?? [:]
+        var order = defaults.stringArray(forKey: orderKey) ?? []
+        dict[key] = fill
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > maxEntries {
+            let evicted = order.removeFirst()
+            dict.removeValue(forKey: evicted)
+        }
+        defaults.set(dict, forKey: mapKey)
+        defaults.set(order, forKey: orderKey)
+    }
+}
+
 @MainActor
 final class MPVPlayerState: ObservableObject {
     @Published var isPaused = false
@@ -48,12 +80,20 @@ final class MPVPlayerState: ObservableObject {
     @Published var playbackSpeed: Double = 1.0
     @Published var isFillScreen = false
     @Published var videoBadge = "正在加载原画流…"
+    @Published var videoResolutionText = "检测中…"
+    @Published var videoCodecText = "—"
+    @Published var hwdecText = "—"
+    @Published var dynamicRangeText = "SDR"
+    @Published var audioCodecText = "—"
+    @Published var fileSizeText = "—"
+    @Published var subPosOffset: Int = 0
     @Published var audioTracks: [MPVTrack] = []
     @Published var subtitleTracks: [MPVTrack] = []
     @Published var selectedAudioID: Int?
     @Published var selectedSubtitleID: Int?
     @Published var errorMessage: String?
 
+    var mediaPath: String = ""
     weak var controller: MPVMetalViewController?
     var onProgressUpdate: ((Double, Double, Bool) -> Void)?
 
@@ -100,13 +140,35 @@ final class MPVPlayerState: ObservableObject {
         controller?.setSubtitleTrack(id)
     }
 
+    func configureInitialAspectFill(for videoPath: String) {
+        mediaPath = videoPath
+        isFillScreen = MediaAspectFillPreferenceStore.preferredFillScreen(for: videoPath)
+    }
+
     func toggleAspectFill() {
         isFillScreen.toggle()
-        controller?.setAspectFill(isFillScreen)
+        if !mediaPath.isEmpty {
+            MediaAspectFillPreferenceStore.saveFillScreen(isFillScreen, for: mediaPath)
+        }
+        controller?.setAspectFill(isFillScreen, subPosOffset: subPosOffset)
+    }
+
+    func adjustSubtitlePosition(delta: Int) {
+        subPosOffset = max(-24, min(12, subPosOffset + delta))
+        controller?.applySubtitleLayout(isFillScreen: isFillScreen, subPosOffset: subPosOffset)
+    }
+
+    func resetSubtitlePosition() {
+        subPosOffset = 0
+        controller?.applySubtitleLayout(isFillScreen: isFillScreen, subPosOffset: 0)
     }
 
     func shutdown() {
         controller?.teardown()
+    }
+
+    func shutdownAsync() {
+        controller?.teardownAsync()
     }
 }
 
@@ -154,17 +216,24 @@ final class MPVMetalViewController: UIViewController {
     private var isDestroyed = false
     private var isPausedRaw = false
     private var isFillScreenRaw = false
+    private var subPosOffsetRaw: Int = 0
     private var isVideoSuspendedForBackground = false
     private var wasPlayingBeforeBackground = false
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var lastSyncedDrawableSize: CGSize = .zero
     private var lastSyncedScale: CGFloat = 0
+    private var pendingResizeWorkItem: DispatchWorkItem?
+    private var useMicroCropForReconfig = false
+    private var reconfigRetryCount = 0
+    private var didTriggerInitialLoadedSync = false
 
     let item: PlaybackItem
     let state: MPVPlayerState
 
     private var videoWidth: Int = 0
     private var videoHeight: Int = 0
+    private var rawVideoWidth: Int = 0
+    private var rawVideoHeight: Int = 0
     private var videoCodec: String = ""
     private var audioCodec: String = ""
     private var hwdecCurrent: String = ""
@@ -180,6 +249,7 @@ final class MPVMetalViewController: UIViewController {
     init(item: PlaybackItem, state: MPVPlayerState) {
         self.item = item
         self.state = state
+        self.isFillScreenRaw = MediaAspectFillPreferenceStore.preferredFillScreen(for: item.videoPath)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -206,15 +276,19 @@ final class MPVMetalViewController: UIViewController {
         ])
         metalLayer = metalHostView.metalLayer
         metalHostView.onLayout = { [weak self] in
-            self?.syncMetalDrawableSize()
+            self?.syncMetalDrawableSize(triggerReconfig: true)
         }
 
         view.layoutIfNeeded()
-        syncMetalDrawableSize()
+        syncMetalDrawableSize(triggerReconfig: false)
         registerLifecycleObservers()
 
+        let initialFileSize = Self.formatFileSize(item.fileSize)
+        let initialPath = item.videoPath
         Task { @MainActor [weak self] in
             self?.state.controller = self
+            self?.state.configureInitialAspectFill(for: initialPath)
+            self?.state.fileSizeText = initialFileSize
             UIApplication.shared.isIdleTimerDisabled = true
         }
 
@@ -224,7 +298,7 @@ final class MPVMetalViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        syncMetalDrawableSize()
+        syncMetalDrawableSize(triggerReconfig: true)
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
@@ -232,16 +306,20 @@ final class MPVMetalViewController: UIViewController {
         coordinator.animate(alongsideTransition: { [weak self] _ in
             guard let self else { return }
             self.view.layoutIfNeeded()
-            self.syncMetalDrawableSize(explicitSize: size)
+            self.syncMetalDrawableSize(explicitSize: size, triggerReconfig: true, forceReconfigCheck: true)
         }, completion: { [weak self] _ in
             guard let self else { return }
             self.view.layoutIfNeeded()
-            self.syncMetalDrawableSize()
-            self.nudgeVideoRedraw()
+            self.syncMetalDrawableSize(triggerReconfig: true, forceReconfigCheck: true)
+            self.scheduleVideoOutputSync(delay: 0.14)
         })
     }
 
-    private func syncMetalDrawableSize(explicitSize: CGSize? = nil) {
+    private func syncMetalDrawableSize(
+        explicitSize: CGSize? = nil,
+        triggerReconfig: Bool = true,
+        forceReconfigCheck: Bool = false
+    ) {
         guard let metalLayer else { return }
         let targetSize = explicitSize ?? metalHostView.bounds.size
         guard targetSize.width.isFinite && targetSize.height.isFinite,
@@ -255,22 +333,89 @@ final class MPVMetalViewController: UIViewController {
             width: max(2, (targetSize.width * scale).rounded()),
             height: max(2, (targetSize.height * scale).rounded())
         )
-        guard pixelSize != lastSyncedDrawableSize || scale != lastSyncedScale else { return }
-        lastSyncedDrawableSize = pixelSize
-        lastSyncedScale = scale
+        let sizeChanged = pixelSize != lastSyncedDrawableSize || scale != lastSyncedScale
+        if sizeChanged {
+            lastSyncedDrawableSize = pixelSize
+            lastSyncedScale = scale
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = pixelSize
-        CATransaction.commit()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.contentsScale = scale
+            metalLayer.drawableSize = pixelSize
+            CATransaction.commit()
+        }
+        if triggerReconfig && (sizeChanged || forceReconfigCheck) {
+            scheduleVideoOutputSync(delay: sizeChanged ? 0.04 : 0.0)
+        }
     }
 
-    private func nudgeVideoRedraw() {
-        let fill = isFillScreenRaw
-        queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
-            mpv_set_property_string(handle, "panscan", fill ? "1.0" : "0.0")
+    private func scheduleVideoOutputSync(delay: TimeInterval) {
+        pendingResizeWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let targetSize = self.lastSyncedDrawableSize
+            let suspended = self.isVideoSuspendedForBackground
+            guard !suspended, targetSize.width > 1, targetSize.height > 1 else { return }
+            self.queue.async { [weak self] in
+                self?.syncMPVOutputSize(targetPixelSize: targetSize, allowRetry: true)
+            }
+        }
+        pendingResizeWorkItem = work
+        if delay <= 0 {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func syncMPVOutputSize(targetPixelSize: CGSize, allowRetry: Bool) {
+        guard let handle = self.mpv, !self.isDestroyed else { return }
+        var osdW: Int64 = 0
+        var osdH: Int64 = 0
+        mpv_get_property(handle, "osd-width", MPV_FORMAT_INT64, &osdW)
+        mpv_get_property(handle, "osd-height", MPV_FORMAT_INT64, &osdH)
+        let targetW = Int64(targetPixelSize.width.rounded())
+        let targetH = Int64(targetPixelSize.height.rounded())
+        guard osdW > 0, osdH > 0 else { return }
+        if abs(osdW - targetW) <= 4 && abs(osdH - targetH) <= 4 {
+            reconfigRetryCount = 0
+            return
+        }
+
+        var w = Int64(rawVideoWidth > 16 ? rawVideoWidth : videoWidth)
+        var h = Int64(rawVideoHeight > 16 ? rawVideoHeight : videoHeight)
+        if w <= 16 || h <= 16 {
+            var pw: Int64 = 0
+            var ph: Int64 = 0
+            mpv_get_property(handle, "video-params/w", MPV_FORMAT_INT64, &pw)
+            mpv_get_property(handle, "video-params/h", MPV_FORMAT_INT64, &ph)
+            if pw > 16 && ph > 16 {
+                w = pw
+                h = ph
+                if rawVideoWidth <= 16 || rawVideoHeight <= 16 {
+                    rawVideoWidth = Int(pw)
+                    rawVideoHeight = Int(ph)
+                }
+            }
+        }
+        guard w > 16 && h > 16 else { return }
+
+        useMicroCropForReconfig.toggle()
+        let cropValue = useMicroCropForReconfig ? "\(w)x\(max(2, (h - 2) & ~1))+0+0" : ""
+        mpv_set_property_string(handle, "video-crop", cropValue)
+        applySubtitleOptionsOnQueue(handle, fill: isFillScreenRaw, offset: subPosOffsetRaw)
+
+        if allowRetry && reconfigRetryCount < 1 {
+            reconfigRetryCount += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self else { return }
+                let freshSize = self.lastSyncedDrawableSize
+                let suspended = self.isVideoSuspendedForBackground
+                guard !suspended, freshSize.width > 1, freshSize.height > 1 else { return }
+                self.queue.async { [weak self] in
+                    self?.syncMPVOutputSize(targetPixelSize: freshSize, allowRetry: false)
+                }
+            }
         }
     }
 
@@ -324,18 +469,22 @@ final class MPVMetalViewController: UIViewController {
         isVideoSuspendedForBackground = false
         let shouldResume = wasPlayingBeforeBackground
         let fill = isFillScreenRaw
+        let offset = subPosOffsetRaw
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self else { return }
             self.view.layoutIfNeeded()
             self.lastSyncedDrawableSize = .zero
-            self.syncMetalDrawableSize()
+            self.syncMetalDrawableSize(triggerReconfig: false)
             self.queue.async { [weak self] in
                 guard let self, let handle = self.mpv, !self.isDestroyed else { return }
                 mpv_set_property_string(handle, "vid", "auto")
-                mpv_set_property_string(handle, "panscan", fill ? "1.0" : "0.0")
+                self.applySubtitleOptionsOnQueue(handle, fill: fill, offset: offset)
                 if shouldResume {
                     mpv_set_property_string(handle, "pause", "no")
                 }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.scheduleVideoOutputSync(delay: 0.0)
             }
         }
     }
@@ -438,6 +587,14 @@ final class MPVMetalViewController: UIViewController {
         checkError(mpv_set_option_string(handle, "sub-codepage", "utf-8"))
         checkError(mpv_set_option_string(handle, "subs-match-os-language", "yes"))
         checkError(mpv_set_option_string(handle, "subs-fallback", "yes"))
+        let initialFill = isFillScreenRaw
+        checkError(mpv_set_option_string(handle, "panscan", initialFill ? "1.0" : "0.0"))
+        checkError(mpv_set_option_string(handle, "blend-subtitles", "no"))
+        checkError(mpv_set_option_string(handle, "sub-scale-by-window", "yes"))
+        checkError(mpv_set_option_string(handle, "sub-use-margins", "yes"))
+        checkError(mpv_set_option_string(handle, "sub-ass-force-margins", initialFill ? "yes" : "no"))
+        checkError(mpv_set_option_string(handle, "stretch-image-subs-to-screen", initialFill ? "yes" : "no"))
+        checkError(mpv_set_option_string(handle, "sub-pos", initialFill ? "94" : "98"))
         checkError(mpv_set_option_string(handle, "force-media-title", item.title))
 
         if !item.subtitles.isEmpty {
@@ -568,20 +725,78 @@ final class MPVMetalViewController: UIViewController {
         }
     }
 
-    func setAspectFill(_ fill: Bool) {
-        isFillScreenRaw = fill
+    func setAspectFill(_ fill: Bool, subPosOffset: Int = 0) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDestroyed else { return }
-            mpv_set_property_string(handle, "panscan", fill ? "1.0" : "0.0")
+            self.isFillScreenRaw = fill
+            self.subPosOffsetRaw = subPosOffset
+            self.applySubtitleOptionsOnQueue(handle, fill: fill, offset: subPosOffset)
+        }
+    }
+
+    func applySubtitleLayout(isFillScreen: Bool, subPosOffset: Int) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            self.isFillScreenRaw = isFillScreen
+            self.subPosOffsetRaw = subPosOffset
+            self.applySubtitleOptionsOnQueue(handle, fill: isFillScreen, offset: subPosOffset)
+        }
+    }
+
+    private func applySubtitleOptionsOnQueue(_ handle: OpaquePointer, fill: Bool, offset: Int) {
+        let clampedPos = max(60, min(100, (fill ? 94 : 98) + offset))
+        mpv_set_property_string(handle, "panscan", fill ? "1.0" : "0.0")
+        mpv_set_property_string(handle, "blend-subtitles", "no")
+        mpv_set_property_string(handle, "sub-scale-by-window", "yes")
+        mpv_set_property_string(handle, "sub-use-margins", "yes")
+        mpv_set_property_string(handle, "sub-ass-force-margins", fill ? "yes" : "no")
+        mpv_set_property_string(handle, "stretch-image-subs-to-screen", fill ? "yes" : "no")
+        mpv_set_property_string(handle, "sub-pos", "\(clampedPos)")
+    }
+
+    func teardownAsync() {
+        if Thread.isMainThread {
+            pendingResizeWorkItem?.cancel()
+            pendingResizeWorkItem = nil
+            removeLifecycleObservers()
+            UIApplication.shared.isIdleTimerDisabled = false
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.pendingResizeWorkItem?.cancel()
+                self?.pendingResizeWorkItem = nil
+                self?.removeLifecycleObservers()
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+        let proxyToStop = localProxy
+        localProxy = nil
+        proxyToStop?.stop()
+        queue.async { [weak self] in
+            guard let self, !self.isDestroyed, let handle = self.mpv else { return }
+            self.isDestroyed = true
+            let finalPos = self.latestPos
+            let finalDur = self.latestDuration
+            mpv_set_wakeup_callback(handle, nil, nil)
+            self.mpv = nil
+            mpv_terminate_destroy(handle)
+            if finalDur > 30 && finalPos >= 3 {
+                DispatchQueue.main.async {
+                    self.state.onProgressUpdate?(finalPos, finalDur, true)
+                }
+            }
         }
     }
 
     func teardown() {
         if Thread.isMainThread {
+            pendingResizeWorkItem?.cancel()
+            pendingResizeWorkItem = nil
             removeLifecycleObservers()
             UIApplication.shared.isIdleTimerDisabled = false
         } else {
             DispatchQueue.main.async { [weak self] in
+                self?.pendingResizeWorkItem?.cancel()
+                self?.pendingResizeWorkItem = nil
                 self?.removeLifecycleObservers()
                 UIApplication.shared.isIdleTimerDisabled = false
             }
@@ -637,6 +852,10 @@ final class MPVMetalViewController: UIViewController {
                     self.refreshTracks(handle)
                     DispatchQueue.main.async {
                         self.state.isBuffering = false
+                        if !self.didTriggerInitialLoadedSync {
+                            self.didTriggerInitialLoadedSync = true
+                            self.scheduleVideoOutputSync(delay: 0.08)
+                        }
                     }
                 case MPV_EVENT_END_FILE:
                     if let endInfo = UnsafePointer<mpv_event_end_file>(OpaquePointer(event.pointee.data))?.pointee,
@@ -721,10 +940,18 @@ final class MPVMetalViewController: UIViewController {
             isHDR = peak > 1.0
             updateBadge()
         case "video-params/w":
-            videoWidth = Int(UnsafePointer<Int64>(OpaquePointer(data)).pointee)
+            let value = Int(UnsafePointer<Int64>(OpaquePointer(data)).pointee)
+            videoWidth = value
+            if !useMicroCropForReconfig && value > 16 {
+                rawVideoWidth = max(rawVideoWidth, value)
+            }
             updateBadge()
         case "video-params/h":
-            videoHeight = Int(UnsafePointer<Int64>(OpaquePointer(data)).pointee)
+            let value = Int(UnsafePointer<Int64>(OpaquePointer(data)).pointee)
+            videoHeight = value
+            if !useMicroCropForReconfig && value > 16 {
+                rawVideoHeight = max(rawVideoHeight, value)
+            }
             updateBadge()
         case "video-codec":
             if let cstr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(data)).pointee {
@@ -748,21 +975,42 @@ final class MPVMetalViewController: UIViewController {
         }
     }
 
+    private static func formatFileSize(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "—" }
+        let gb = Double(bytes) / 1_073_741_824.0
+        if gb >= 1.0 {
+            return String(format: "%.1f GB", gb)
+        }
+        let mb = Double(bytes) / 1_048_576.0
+        if mb >= 1.0 {
+            return String(format: "%.0f MB", mb)
+        }
+        return String(format: "%.0f KB", Double(bytes) / 1024.0)
+    }
+
     private func updateBadge() {
         var parts: [String] = []
+        let resolutionText = (videoWidth > 0 && videoHeight > 0) ? "\(videoWidth) × \(videoHeight)" : "检测中…"
         if videoWidth > 0 && videoHeight > 0 {
             parts.append("\(videoWidth)×\(videoHeight)")
         }
+        let shortCodec = videoCodec.components(separatedBy: " ").first ?? videoCodec
+        let codecText = videoCodec.isEmpty ? "—" : shortCodec
         if !videoCodec.isEmpty {
-            let shortCodec = videoCodec.components(separatedBy: " ").first ?? videoCodec
             parts.append(shortCodec)
         }
+        let hwdecLabel: String
         if !hwdecCurrent.isEmpty && hwdecCurrent != "no" {
             parts.append("硬解")
+            hwdecLabel = "VideoToolbox 硬解"
+        } else {
+            hwdecLabel = videoCodec.isEmpty ? "—" : "软件解码"
         }
+        let drLabel = isHDR ? "HDR" : "SDR"
         if isHDR {
             parts.append("HDR")
         }
+        let audioText = audioCodec.isEmpty ? "—" : audioCodec
         if !audioCodec.isEmpty {
             parts.append(audioCodec)
         }
@@ -772,9 +1020,16 @@ final class MPVMetalViewController: UIViewController {
                 parts.append(String(format: "%.1f GB 原盘", gb))
             }
         }
+        let fileSizeLabel = Self.formatFileSize(item.fileSize)
         let text = parts.isEmpty ? "原画直出" : parts.joined(separator: " · ")
         DispatchQueue.main.async {
             self.state.videoBadge = text
+            self.state.videoResolutionText = resolutionText
+            self.state.videoCodecText = codecText
+            self.state.hwdecText = hwdecLabel
+            self.state.dynamicRangeText = drLabel
+            self.state.audioCodecText = audioText
+            self.state.fileSizeText = fileSizeLabel
         }
     }
 

@@ -6,7 +6,6 @@ enum AppTab: Hashable {
     case history
     case files
     case account
-    case search
 }
 
 struct FolderDestination: Hashable {
@@ -26,7 +25,6 @@ struct MainMediaRootView: View {
     @State private var libraryPath = NavigationPath()
     @State private var historyPath = NavigationPath()
     @State private var filesPath = NavigationPath()
-    @State private var searchPath = NavigationPath()
     @State private var accountPath = NavigationPath()
     @State private var searchQuery = ""
 
@@ -53,7 +51,7 @@ struct MainMediaRootView: View {
             TabView(selection: $selectedTab) {
                 Tab("媒体库", systemImage: "film.stack", value: AppTab.library) {
                     NavigationStack(path: $libraryPath) {
-                        LibraryTabView(store: store, sync: sync)
+                        LibraryTabView(store: store, sync: sync, searchQuery: $searchQuery)
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
@@ -89,17 +87,6 @@ struct MainMediaRootView: View {
                         AccountAndStorageTabView(store: store, sync: sync)
                     }
                 }
-                Tab(value: AppTab.search, role: .search) {
-                    NavigationStack(path: $searchPath) {
-                        SearchTabView(store: store, query: $searchQuery)
-                            .navigationDestination(for: FolderDestination.self) { dest in
-                                DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
-                            }
-                            .navigationDestination(for: MediaDetailDestination.self) { dest in
-                                MediaDetailView(item: dest.item, store: store, sync: sync)
-                            }
-                    }
-                }
             }
             .tabViewStyle(.sidebarAdaptable)
             .tabBarMinimizeBehavior(.onScrollDown)
@@ -107,7 +94,7 @@ struct MainMediaRootView: View {
             TabView(selection: $selectedTab) {
                 Tab("媒体库", systemImage: "film.stack", value: AppTab.library) {
                     NavigationStack(path: $libraryPath) {
-                        LibraryTabView(store: store, sync: sync)
+                        LibraryTabView(store: store, sync: sync, searchQuery: $searchQuery)
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
@@ -130,17 +117,6 @@ struct MainMediaRootView: View {
                 Tab("文件", systemImage: "folder", value: AppTab.files) {
                     NavigationStack(path: $filesPath) {
                         DirectoryBrowserView(title: "全部文件", path: "/", store: store)
-                            .navigationDestination(for: FolderDestination.self) { dest in
-                                DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
-                            }
-                            .navigationDestination(for: MediaDetailDestination.self) { dest in
-                                MediaDetailView(item: dest.item, store: store, sync: sync)
-                            }
-                    }
-                }
-                Tab("搜索", systemImage: "magnifyingglass", value: AppTab.search) {
-                    NavigationStack(path: $searchPath) {
-                        SearchTabView(store: store, query: $searchQuery)
                             .navigationDestination(for: FolderDestination.self) { dest in
                                 DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                             }
@@ -159,7 +135,7 @@ struct MainMediaRootView: View {
         } else {
             TabView(selection: $selectedTab) {
                 NavigationStack(path: $libraryPath) {
-                    LibraryTabView(store: store, sync: sync)
+                    LibraryTabView(store: store, sync: sync, searchQuery: $searchQuery)
                         .navigationDestination(for: FolderDestination.self) { dest in
                             DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
                         }
@@ -194,18 +170,6 @@ struct MainMediaRootView: View {
                 .tabItem { Label("文件", systemImage: "folder") }
                 .tag(AppTab.files)
 
-                NavigationStack(path: $searchPath) {
-                    SearchTabView(store: store, query: $searchQuery)
-                        .navigationDestination(for: FolderDestination.self) { dest in
-                            DirectoryBrowserView(title: dest.title, path: dest.path, store: store)
-                        }
-                        .navigationDestination(for: MediaDetailDestination.self) { dest in
-                            MediaDetailView(item: dest.item, store: store, sync: sync)
-                        }
-                }
-                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
-                .tag(AppTab.search)
-
                 NavigationStack(path: $accountPath) {
                     AccountAndStorageTabView(store: store, sync: sync)
                 }
@@ -219,7 +183,7 @@ struct MainMediaRootView: View {
     private var preparingOverlay: some View {
         let pill = HStack(spacing: 10) {
             ProgressView()
-            Text("正在解析原画流与字幕…")
+            Text("正在加载")
                 .font(.subheadline.weight(.medium))
         }
         .padding(.horizontal, 20)
@@ -241,6 +205,7 @@ struct MainMediaRootView: View {
 struct LibraryTabView: View {
     @ObservedObject var store: MediaLibraryStore
     @ObservedObject var sync: CloudSyncManager
+    @Binding var searchQuery: String
     @ObservedObject private var metaStore = MediaMetadataStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @State private var showLibraryManager = false
@@ -261,6 +226,80 @@ struct LibraryTabView: View {
     }
 
     var body: some View {
+        LibrarySearchContainer(store: store, searchQuery: $searchQuery) {
+            libraryContent
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("媒体库")
+        .searchable(
+            text: $searchQuery,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "搜索片名、演员、年份或文件"
+        )
+        .onSubmit(of: .search) {
+            let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            var updated = (UserDefaults.standard.stringArray(forKey: "openlist.recentSearches") ?? [])
+                .filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+            updated.insert(trimmed, at: 0)
+            UserDefaults.standard.set(Array(updated.prefix(10)), forKey: "openlist.recentSearches")
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task {
+                        await metaStore.scrapeItems(store.libraryItems, store: store, force: true)
+                    }
+                } label: {
+                    if metaStore.isScraping {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "sparkles")
+                    }
+                }
+                .accessibilityLabel("重新刮削海报")
+                .disabled(metaStore.isScraping || store.libraryItems.isEmpty)
+
+                Button {
+                    showLibraryManager = true
+                } label: {
+                    Image(systemName: "folder.badge.gearshape")
+                }
+                .accessibilityLabel("媒体库管理")
+
+                Button {
+                    Task {
+                        await sync.syncIfSignedIn()
+                        await store.discoverLibraryRoot(forceRefresh: true)
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+        }
+        .sheet(isPresented: $showLibraryManager) {
+            LibraryManagementSheet(store: store, sync: sync)
+        }
+        .sheet(item: $rematchItem) { target in
+            MediaRematchSheet(item: target, metaStore: metaStore)
+        }
+        .task(id: store.libraryItems.map(\.path).joined(separator: "|")) {
+            await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
+        }
+        .onChange(of: sync.mediaOverrides) { _ in
+            Task {
+                await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
+            }
+        }
+        .onChange(of: sync.libraryFolders) { _ in
+            if let filter = selectedSectionFilter, !sync.libraryFolders.contains(filter) {
+                selectedSectionFilter = nil
+            }
+            Task { await store.discoverLibraryRoot(forceRefresh: false) }
+        }
+    }
+
+    private var libraryContent: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
                 if store.librarySections.count > 1 {
@@ -390,63 +429,8 @@ struct LibraryTabView: View {
             }
             .padding(.vertical, 14)
         }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("媒体库")
         .refreshable {
             await store.refreshLibraryUserInitiated()
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    Task {
-                        await metaStore.scrapeItems(store.libraryItems, store: store, force: true)
-                    }
-                } label: {
-                    if metaStore.isScraping {
-                        ProgressView()
-                    } else {
-                        Image(systemName: "sparkles")
-                    }
-                }
-                .accessibilityLabel("重新刮削海报")
-                .disabled(metaStore.isScraping || store.libraryItems.isEmpty)
-
-                Button {
-                    showLibraryManager = true
-                } label: {
-                    Image(systemName: "folder.badge.gearshape")
-                }
-                .accessibilityLabel("媒体库管理")
-
-                Button {
-                    Task {
-                        await sync.syncIfSignedIn()
-                        await store.discoverLibraryRoot(forceRefresh: true)
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-            }
-        }
-        .sheet(isPresented: $showLibraryManager) {
-            LibraryManagementSheet(store: store, sync: sync)
-        }
-        .sheet(item: $rematchItem) { target in
-            MediaRematchSheet(item: target, metaStore: metaStore)
-        }
-        .task(id: store.libraryItems.map(\.path).joined(separator: "|")) {
-            await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
-        }
-        .onChange(of: sync.mediaOverrides) { _ in
-            Task {
-                await metaStore.scrapeItems(store.libraryItems, store: store, force: false)
-            }
-        }
-        .onChange(of: sync.libraryFolders) { _ in
-            if let filter = selectedSectionFilter, !sync.libraryFolders.contains(filter) {
-                selectedSectionFilter = nil
-            }
-            Task { await store.discoverLibraryRoot(forceRefresh: false) }
         }
     }
 
@@ -463,6 +447,38 @@ struct LibraryTabView: View {
                 .foregroundStyle(isSelected ? Color.white : Color.primary)
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct LibrarySearchContainer<Content: View>: View {
+    @ObservedObject var store: MediaLibraryStore
+    @Binding var searchQuery: String
+    @Environment(\.isSearching) private var isSearching
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let hasQuery = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if isSearching || hasQuery {
+            SearchTabView(store: store, query: $searchQuery, embeddedInLibrary: true)
+        } else {
+            content()
+        }
+    }
+}
+
+private struct OptionalSearchNavigationModifier: ViewModifier {
+    let enabled: Bool
+    @Binding var query: String
+    let onSubmit: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .navigationTitle("搜索")
+                .searchable(text: $query, prompt: "搜索片名、演员、年份或文件")
+        } else {
+            content
+        }
     }
 }
 
@@ -987,23 +1003,27 @@ struct MediaDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 ZStack(alignment: .bottomLeading) {
-                    CachedRemoteImage(relativePath: meta?.backdrop_path ?? meta?.poster_path, contentMode: .fill) {
-                        LinearGradient(
-                            colors: [Color(red: 0.14, green: 0.22, blue: 0.36), Color(red: 0.08, green: 0.10, blue: 0.18)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 270)
+                        .overlay {
+                            CachedRemoteImage(relativePath: meta?.backdrop_path ?? meta?.poster_path, contentMode: .fill) {
+                                LinearGradient(
+                                    colors: [Color(red: 0.14, green: 0.22, blue: 0.36), Color(red: 0.08, green: 0.10, blue: 0.18)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            }
+                            .allowsHitTesting(false)
+                        }
+                        .clipped()
+                        .overlay(
+                            LinearGradient(
+                                colors: [.clear, .black.opacity(0.45), Color(.systemGroupedBackground)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                    }
-                    .frame(height: 270)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-                    .overlay(
-                        LinearGradient(
-                            colors: [.clear, .black.opacity(0.45), Color(.systemGroupedBackground)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
 
                     HStack(alignment: .bottom, spacing: 14) {
                         CachedRemoteImage(relativePath: meta?.poster_path, contentMode: .fill) {
@@ -1052,10 +1072,13 @@ struct MediaDetailView: View {
                                     .lineLimit(1)
                             }
                         }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal)
                     .padding(.bottom, 8)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 18) {
                     if let genres = meta?.genres, !genres.isEmpty {
@@ -1072,7 +1095,7 @@ struct MediaDetailView: View {
                         }
                     }
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         if !isCollectionItem {
                             if let primary = primaryPlayable {
                                 Button {
@@ -1080,9 +1103,13 @@ struct MediaDetailView: View {
                                 } label: {
                                     if let resume = savedResumeEntry {
                                         Label("继续观看 \(formatSeconds(resume.position))", systemImage: "play.fill")
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
                                             .frame(maxWidth: .infinity)
                                     } else {
                                         Label("立即播放", systemImage: "play.fill")
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
                                             .frame(maxWidth: .infinity)
                                     }
                                 }
@@ -1096,16 +1123,20 @@ struct MediaDetailView: View {
                                         ProgressView()
                                     } else {
                                         Label("投屏", systemImage: "airplayvideo")
+                                            .lineLimit(1)
                                     }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.large)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .disabled(isPreparingCast)
                             } else if item.isDir {
                                 Button {
                                     store.playDirectoryPrimaryVideo(at: item.path)
                                 } label: {
                                     Label("播放主影片", systemImage: "play.fill")
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1118,10 +1149,12 @@ struct MediaDetailView: View {
                                         ProgressView()
                                     } else {
                                         Label("投屏", systemImage: "airplayvideo")
+                                            .lineLimit(1)
                                     }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.large)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .disabled(isPreparingCast)
                             }
                         }
@@ -1130,9 +1163,11 @@ struct MediaDetailView: View {
                             showRematchSheet = true
                         } label: {
                             Label("修正匹配", systemImage: "wand.and.stars")
+                                .lineLimit(1)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.large)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
 
                     if let overview = meta?.overview, !overview.isEmpty {
@@ -1266,6 +1301,7 @@ struct MediaDetailView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 28)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle(meta?.matched == true ? (meta?.title ?? item.displayTitle) : item.displayTitle)
@@ -1472,7 +1508,8 @@ struct MediaDetailView: View {
                         .foregroundStyle(Color.accentColor)
                 }
             }
-            Spacer()
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 4)
             if !child.isDir && child.size > 0 {
                 Text(child.formattedSize)
                     .font(.caption2.monospacedDigit())
@@ -1823,6 +1860,7 @@ struct SearchTabView: View {
     @ObservedObject var store: MediaLibraryStore
     @ObservedObject private var metaStore = MediaMetadataStore.shared
     @Binding var query: String
+    var embeddedInLibrary: Bool = false
 
     @State private var results: [MediaItem] = []
     @State private var isRemoteSearching = false
@@ -1959,8 +1997,14 @@ struct SearchTabView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("搜索")
-        .searchable(text: $query, prompt: "搜索片名、演员、年份或文件")
+        .modifier(OptionalSearchNavigationModifier(enabled: !embeddedInLibrary, query: $query, onSubmit: {
+            saveRecentQuery(query)
+        }))
+        .onAppear {
+            if embeddedInLibrary {
+                runSearch(for: query)
+            }
+        }
         .onSubmit(of: .search) {
             saveRecentQuery(query)
         }

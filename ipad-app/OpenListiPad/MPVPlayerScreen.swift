@@ -254,9 +254,14 @@ struct MPVPlayerScreen: View {
     @State private var showCastSheet = false
     @State private var wasPausedBeforeCast = false
     @State private var didDismiss = false
+    @State private var isLandscape: Bool = AppOrientationManager.shared.isCurrentSceneLandscape
+    @State private var showInfoPanel = false
+    @State private var isDismissing = false
 
     private let speeds: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var isCompact: Bool { hSizeClass == .compact }
+    private var orientationButtonTitle: String { isLandscape ? "调整为竖屏" : "调整为横屏" }
+    private var orientationButtonIcon: String { isLandscape ? "rectangle.portrait" : "rectangle.landscape" }
 
     var body: some View {
         ZStack {
@@ -268,6 +273,13 @@ struct MPVPlayerScreen: View {
             // Coordinated UIKit gesture layer: single tap, double tap, long-press 2x boost, seek & landscape brightness/volume
             PlayerGestureOverlay(
                 onSingleTap: {
+                    if showInfoPanel {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showInfoPanel = false
+                        }
+                        scheduleAutoHide()
+                        return
+                    }
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls.toggle()
                     }
@@ -418,15 +430,35 @@ struct MPVPlayerScreen: View {
                     .padding()
                 }
 
-                if showControls {
-                    controlsOverlay
-                        .transition(.opacity)
-                }
+                controlsOverlay
+                    .opacity(showControls ? 1 : 0)
+                    .allowsHitTesting(showControls)
+                    .animation(.easeInOut(duration: 0.22), value: showControls)
+
+                playbackInfoOverlay
+                    .opacity(showInfoPanel ? 1 : 0)
+                    .scaleEffect(showInfoPanel ? 1 : 0.96)
+                    .allowsHitTesting(showInfoPanel)
+                    .animation(.easeInOut(duration: 0.22), value: showInfoPanel)
+
+                Color.black
+                    .ignoresSafeArea()
+                    .opacity(isDismissing ? 1 : 0)
+                    .allowsHitTesting(isDismissing)
+                    .zIndex(50)
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { updateOrientationState(for: geo.size) }
+                    .onChange(of: geo.size) { newSize in updateOrientationState(for: newSize) }
+            }
+        )
         .statusBarHidden(!showControls)
         .onAppear {
             didDismiss = false
-            AppOrientationManager.shared.allowPlayerRotations()
+            state.configureInitialAspectFill(for: item.videoPath)
+            AppOrientationManager.shared.enterPlayerLandscape()
             state.onProgressUpdate = { pos, dur, pushNow in
                 CloudSyncManager.shared.recordPlaybackProgress(
                     path: item.videoPath,
@@ -453,7 +485,9 @@ struct MPVPlayerScreen: View {
             endLongPressBoost()
             hideTask?.cancel()
             state.shutdown()
-            AppOrientationManager.shared.lockToDefaultPortrait()
+            if !didDismiss {
+                AppOrientationManager.shared.lockToDefaultPortrait()
+            }
         }
         .sheet(isPresented: $showCastSheet) {
             CastControlSheet(item: item, initialTime: state.currentTime) { latestCastTime in
@@ -474,9 +508,149 @@ struct MPVPlayerScreen: View {
         didDismiss = true
         endLongPressBoost()
         hideTask?.cancel()
-        state.shutdown()
-        AppOrientationManager.shared.lockToDefaultPortrait()
-        onDismiss()
+        showInfoPanel = false
+        showControls = false
+        state.setPaused(true)
+        let wasLandscape = isLandscape || AppOrientationManager.shared.isCurrentSceneLandscape
+        withAnimation(.easeOut(duration: 0.10)) {
+            isDismissing = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+            state.shutdownAsync()
+            AppOrientationManager.shared.lockToDefaultPortrait()
+            let dismissDelay: TimeInterval = (UIDevice.current.userInterfaceIdiom == .phone && wasLandscape) ? 0.22 : 0.04
+            DispatchQueue.main.asyncAfter(deadline: .now() + dismissDelay) {
+                onDismiss()
+            }
+        }
+    }
+
+    private func toggleInfoPanel() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            showInfoPanel.toggle()
+        }
+        if showInfoPanel {
+            hideTask?.cancel()
+        } else {
+            scheduleAutoHide()
+        }
+    }
+
+    private var playbackInfoOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.42)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        showInfoPanel = false
+                    }
+                    scheduleAutoHide()
+                }
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Label("播放详情", systemImage: "exclamationmark.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            showInfoPanel = false
+                        }
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .frame(width: 26, height: 26)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                }
+
+                Divider().overlay(.white.opacity(0.14))
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        infoRow("文件名", item.title)
+
+                        HStack(spacing: 10) {
+                            infoChip("分辨率", state.videoResolutionText)
+                            infoChip("动态范围", state.dynamicRangeText)
+                        }
+                        HStack(spacing: 10) {
+                            infoChip("视频编码", state.videoCodecText)
+                            infoChip("解码方式", state.hwdecText)
+                        }
+                        HStack(spacing: 10) {
+                            infoChip("音频编码", state.audioCodecText)
+                            infoChip("文件大小", state.fileSizeText)
+                        }
+                        HStack(spacing: 10) {
+                            infoChip(
+                                "实时缓存",
+                                state.cacheDuration > 0 ? "已预缓存 \(Int(state.cacheDuration)) 秒" : "缓冲中…"
+                            )
+                            infoChip("实时网速", state.formattedSpeed ?? "—")
+                        }
+                        HStack(spacing: 10) {
+                            infoChip("画面模式", state.isFillScreen ? "铺满全屏" : "适应屏幕")
+                            infoChip(
+                                "字幕位置",
+                                state.subPosOffset == 0 ? "默认" : "\(state.subPosOffset > 0 ? "+" : "")\(state.subPosOffset)"
+                            )
+                        }
+
+                        infoRow("媒体路径", item.videoPath)
+                    }
+                }
+                .frame(maxHeight: isLandscape ? 236 : 380)
+            }
+            .padding(14)
+            .frame(maxWidth: 380)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.92))
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(.white.opacity(0.18), lineWidth: 0.8)
+            )
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+        }
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.6))
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.95))
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func infoChip(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.58))
+            Text(value)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var controlsOverlay: some View {
@@ -493,32 +667,31 @@ struct MPVPlayerScreen: View {
                         .background(.black.opacity(0.45), in: Circle())
                 }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title)
-                        .font(isCompact ? .subheadline.weight(.semibold) : .headline)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(state.videoBadge)
-                        .font(isCompact ? .caption2 : .caption)
-                        .foregroundStyle(.white.opacity(0.82))
-                        .lineLimit(1)
-                }
+                Text(item.title)
+                    .font(isCompact ? .subheadline.weight(.semibold) : .headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .shadow(color: .black.opacity(0.6), radius: 3, x: 0, y: 1)
 
                 Spacer(minLength: 4)
 
-                if isCompact {
-                    compactMenus
-                } else {
-                    regularMenus
+                speedMenu(compact: isCompact)
+
+                Button {
+                    toggleInfoPanel()
+                } label: {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: isCompact ? 15 : 17, weight: .medium))
+                        .foregroundStyle(showInfoPanel ? .yellow : .white)
+                        .frame(width: isCompact ? 34 : 38, height: isCompact ? 34 : 38)
+                        .background(.black.opacity(0.45), in: Circle())
                 }
+
+                moreActionsMenu
             }
             .padding(.horizontal, isCompact ? 14 : 24)
-            .padding(.top, isCompact ? 10 : 18)
-            .padding(.bottom, isCompact ? 14 : 22)
-            .background(
-                LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea(edges: .top)
-            )
+            .padding(.top, isCompact ? 6 : 12)
+            .padding(.bottom, 6)
 
             Spacer()
 
@@ -561,139 +734,150 @@ struct MPVPlayerScreen: View {
             Spacer()
 
             // Bottom timeline bar
-            VStack(spacing: 6) {
-                HStack(spacing: 10) {
-                    Text(formatTime(isScrubbing ? scrubTime : state.currentTime))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white)
-                        .frame(width: isCompact ? 54 : 64, alignment: .leading)
+            HStack(spacing: 10) {
+                Text(formatTime(isScrubbing ? scrubTime : state.currentTime))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.6), radius: 3, x: 0, y: 1)
+                    .frame(width: isCompact ? 54 : 64, alignment: .leading)
 
-                    Slider(
-                        value: Binding(
-                            get: { isScrubbing ? scrubTime : state.currentTime },
-                            set: { scrubTime = $0 }
-                        ),
-                        in: 0...max(state.duration, 1),
-                        onEditingChanged: { editing in
-                            isScrubbing = editing
-                            if editing {
-                                hideTask?.cancel()
-                            } else {
-                                state.seek(to: scrubTime)
-                                scheduleAutoHide()
-                            }
+                Slider(
+                    value: Binding(
+                        get: { isScrubbing ? scrubTime : state.currentTime },
+                        set: { scrubTime = $0 }
+                    ),
+                    in: 0...max(state.duration, 1),
+                    onEditingChanged: { editing in
+                        isScrubbing = editing
+                        if editing {
+                            hideTask?.cancel()
+                        } else {
+                            state.seek(to: scrubTime)
+                            scheduleAutoHide()
                         }
-                    )
-                    .tint(.white)
-
-                    Text(formatTime(state.duration))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: isCompact ? 54 : 64, alignment: .trailing)
-                }
-
-                if state.cacheDuration > 0 || state.formattedSpeed != nil {
-                    HStack {
-                        Spacer()
-                        let parts = [
-                            state.cacheDuration > 0 ? "已预缓存 \(Int(state.cacheDuration)) 秒" : nil,
-                            state.formattedSpeed
-                        ].compactMap { $0 }
-                        Text(parts.joined(separator: " · "))
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.75))
                     }
-                }
+                )
+                .tint(.white)
+                .shadow(color: .black.opacity(0.6), radius: 3, x: 0, y: 1)
+
+                Text(formatTime(state.duration))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.92))
+                    .shadow(color: .black.opacity(0.6), radius: 3, x: 0, y: 1)
+                    .frame(width: isCompact ? 54 : 64, alignment: .trailing)
             }
             .padding(.horizontal, isCompact ? 16 : 28)
-            .padding(.top, 14)
-            .padding(.bottom, isCompact ? 16 : 26)
-            .background(
-                LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea(edges: .bottom)
-            )
+            .padding(.top, 6)
+            .padding(.bottom, isCompact ? 10 : 18)
         }
     }
 
-    @ViewBuilder
-    private var regularMenus: some View {
-        Button {
-            openCastSheet()
-        } label: {
-            Label("投屏", systemImage: "airplayvideo")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.45), in: Capsule())
-        }
-
-        Button {
-            toggleOrientation()
-            scheduleAutoHide()
-        } label: {
-            Label("旋转", systemImage: "rotate.right")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.45), in: Capsule())
-        }
-
-        Button {
-            state.toggleAspectFill()
-            scheduleAutoHide()
-        } label: {
-            Label(state.isFillScreen ? "适应" : "铺满",
-                  systemImage: state.isFillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.45), in: Capsule())
-        }
-
-        speedMenu(compact: false)
-        if !state.audioTracks.isEmpty { audioMenu(compact: false) }
-        subtitleMenu(compact: false)
-    }
-
-    @ViewBuilder
-    private var compactMenus: some View {
-        Button {
-            openCastSheet()
-        } label: {
-            Image(systemName: "airplayvideo")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
-                .background(.black.opacity(0.45), in: Circle())
-        }
-
-        speedMenu(compact: true)
-        if !state.audioTracks.isEmpty { audioMenu(compact: true) }
-        subtitleMenu(compact: true)
-
+    private var moreActionsMenu: some View {
         Menu {
             Button {
-                state.toggleAspectFill()
-                scheduleAutoHide()
+                openCastSheet()
             } label: {
-                Label(state.isFillScreen ? "适应屏幕" : "铺满屏幕",
-                      systemImage: state.isFillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                Label("投屏", systemImage: "airplayvideo")
             }
 
             Button {
                 toggleOrientation()
                 scheduleAutoHide()
             } label: {
-                Label("横竖屏切换", systemImage: "rotate.right")
+                Label(orientationButtonTitle, systemImage: orientationButtonIcon)
+            }
+
+            Button {
+                state.toggleAspectFill()
+                scheduleAutoHide()
+            } label: {
+                Label(
+                    state.isFillScreen ? "适应屏幕" : "铺满全屏",
+                    systemImage: state.isFillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                )
+            }
+
+            if !state.audioTracks.isEmpty {
+                Menu {
+                    ForEach(state.audioTracks) { track in
+                        Button {
+                            state.selectAudio(track.id)
+                            scheduleAutoHide()
+                        } label: {
+                            HStack {
+                                Text(track.displayName)
+                                if state.selectedAudioID == track.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("音轨", systemImage: "waveform")
+                }
+            }
+
+            Menu {
+                Button {
+                    state.selectSubtitle(nil)
+                    scheduleAutoHide()
+                } label: {
+                    HStack {
+                        Text("关闭字幕")
+                        if state.selectedSubtitleID == nil {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+                ForEach(state.subtitleTracks) { track in
+                    Button {
+                        state.selectSubtitle(track.id)
+                        scheduleAutoHide()
+                    } label: {
+                        HStack {
+                            Text(track.displayName)
+                            if state.selectedSubtitleID == track.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Menu {
+                    Button {
+                        state.adjustSubtitlePosition(delta: -3)
+                        scheduleAutoHide()
+                    } label: {
+                        Label("上移字幕", systemImage: "arrow.up")
+                    }
+                    Button {
+                        state.resetSubtitlePosition()
+                        scheduleAutoHide()
+                    } label: {
+                        Label("恢复默认位置", systemImage: "arrow.counterclockwise")
+                    }
+                    Button {
+                        state.adjustSubtitlePosition(delta: 3)
+                        scheduleAutoHide()
+                    } label: {
+                        Label("下移字幕", systemImage: "arrow.down")
+                    }
+                } label: {
+                    Label(
+                        state.subPosOffset == 0
+                            ? "字幕位置（默认）"
+                            : "字幕位置（\(state.subPosOffset > 0 ? "+" : "")\(state.subPosOffset)）",
+                        systemImage: "text.aligncenter"
+                    )
+                }
+            } label: {
+                Label("字幕", systemImage: "captions.bubble")
             }
         } label: {
             Image(systemName: "ellipsis.circle")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: isCompact ? 16 : 18, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
+                .frame(width: isCompact ? 34 : 38, height: isCompact ? 34 : 38)
                 .background(.black.opacity(0.45), in: Circle())
         }
     }
@@ -720,83 +904,6 @@ struct MPVPlayerScreen: View {
                 .padding(.horizontal, compact ? 9 : 12)
                 .padding(.vertical, compact ? 6 : 8)
                 .background(.black.opacity(0.45), in: Capsule())
-        }
-    }
-
-    private func audioMenu(compact: Bool) -> some View {
-        Menu {
-            ForEach(state.audioTracks) { track in
-                Button {
-                    state.selectAudio(track.id)
-                    scheduleAutoHide()
-                } label: {
-                    HStack {
-                        Text(track.displayName)
-                        if state.selectedAudioID == track.id {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            Group {
-                if compact {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 14, weight: .medium))
-                        .frame(width: 34, height: 34)
-                } else {
-                    Label("音轨", systemImage: "waveform")
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                }
-            }
-            .foregroundStyle(.white)
-            .background(.black.opacity(0.45), in: Capsule())
-        }
-    }
-
-    private func subtitleMenu(compact: Bool) -> some View {
-        Menu {
-            Button {
-                state.selectSubtitle(nil)
-                scheduleAutoHide()
-            } label: {
-                HStack {
-                    Text("关闭字幕")
-                    if state.selectedSubtitleID == nil {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-            ForEach(state.subtitleTracks) { track in
-                Button {
-                    state.selectSubtitle(track.id)
-                    scheduleAutoHide()
-                } label: {
-                    HStack {
-                        Text(track.displayName)
-                        if state.selectedSubtitleID == track.id {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            Group {
-                if compact {
-                    Image(systemName: "captions.bubble")
-                        .font(.system(size: 14, weight: .medium))
-                        .frame(width: 34, height: 34)
-                } else {
-                    Label("字幕", systemImage: "captions.bubble")
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                }
-            }
-            .foregroundStyle(.white)
-            .background(.black.opacity(0.45), in: Capsule())
         }
     }
 
@@ -868,13 +975,22 @@ struct MPVPlayerScreen: View {
         showCastSheet = true
     }
 
+    private func updateOrientationState(for size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let landscape = size.width > size.height
+        if isLandscape != landscape {
+            isLandscape = landscape
+        }
+    }
+
     private func toggleOrientation() {
-        guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first else { return }
-        let isLandscape = scene.interfaceOrientation.isLandscape
-        let target: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscapeRight
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        let sceneLandscape = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?
+            .interfaceOrientation
+            .isLandscape
+        let currentlyLandscape = sceneLandscape ?? isLandscape
+        AppOrientationManager.shared.togglePlayerOrientation(currentlyLandscape: currentlyLandscape)
     }
 
     private func scheduleAutoHide() {
@@ -884,7 +1000,7 @@ struct MPVPlayerScreen: View {
             try? await Task.sleep(nanoseconds: 4_500_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if !isScrubbing && !state.isPaused {
+                if !isScrubbing && !state.isPaused && !showInfoPanel {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         showControls = false
                     }
