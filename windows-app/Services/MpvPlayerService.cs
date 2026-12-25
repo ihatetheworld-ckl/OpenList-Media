@@ -62,7 +62,10 @@ public sealed class MpvPlayerService
         {
             try
             {
-                proxyForRun = new LocalPlaybackStreamProxy();
+                var is115 = OpenListBackendService.Is115Playback(path, details.RawUrl);
+                proxyForRun = new LocalPlaybackStreamProxy(
+                    prefetchAhead: is115 ? 2 : 4,
+                    maxConnections: is115 ? 3 : 8);
                 playUrl = proxyForRun.Start(originalUrl, details.Size, details.Name);
                 lock (_proxyLock) { _activeProxy = proxyForRun; }
             }
@@ -223,7 +226,7 @@ public sealed class MpvPlayerService
     {
         private const long ChunkSize = 4L * 1024 * 1024;
         private const int MaxChunks = 12; // 48 MB LRU
-        private const int PrefetchAhead = 4;
+        private readonly int _prefetchAhead;
 
         private readonly HttpClient _http;
         private TcpListener? _listener;
@@ -239,11 +242,12 @@ public sealed class MpvPlayerService
         private readonly Dictionary<long, Task<byte[]>> _inflight = new();
         private bool _disposed;
 
-        public LocalPlaybackStreamProxy()
+        public LocalPlaybackStreamProxy(int prefetchAhead = 4, int maxConnections = 8)
         {
+            _prefetchAhead = Math.Max(1, prefetchAhead);
             _http = new HttpClient(new SocketsHttpHandler
             {
-                MaxConnectionsPerServer = 8,
+                MaxConnectionsPerServer = Math.Max(1, maxConnections),
                 AllowAutoRedirect = true
             })
             {
@@ -389,7 +393,7 @@ public sealed class MpvPlayerService
         {
             if (_fileSize <= 0) return;
             long totalChunks = (_fileSize + ChunkSize - 1) / ChunkSize;
-            for (int d = 1; d <= PrefetchAhead; d++)
+            for (int d = 1; d <= _prefetchAhead; d++)
             {
                 long next = current + d;
                 if (next >= totalChunks) break;

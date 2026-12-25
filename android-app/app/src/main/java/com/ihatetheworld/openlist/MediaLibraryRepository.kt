@@ -215,6 +215,87 @@ class MediaLibraryRepository private constructor(private val appContext: Context
         }
     }
 
+    suspend fun add115Storage(
+        mountPath: String,
+        cookie: String,
+        source: String = "tv",
+        rootFolderId: String = "0",
+        remark: String = ""
+    ) {
+        val cleanMount = normalizeMount(mountPath).ifBlank { "/115-Cloud" }
+        val cleanSource = source.trim().lowercase().ifEmpty { "tv" }
+        val addition = JSONObject().apply {
+            put("cookie", cookie.trim().trimEnd(';').trim())
+            put("qrcode_token", "")
+            put("qrcode_source", cleanSource)
+            put("page_size", 1000)
+            put("limit_rate", 2)
+            put("root_folder_id", rootFolderId.trim().ifEmpty { "0" })
+        }.toString()
+        withToken { tok ->
+            OpenListClient.postJson(
+                "admin/storage/create",
+                JSONObject().apply {
+                    put("mount_path", cleanMount)
+                    put("driver", "115 Cloud")
+                    put("order", 0)
+                    put("cache_expiration", 30)
+                    put("addition", addition)
+                    put("remark", remark.trim())
+                    put("web_proxy", true)
+                    put("webdav_policy", "native_proxy")
+                    put("enable_sign", false)
+                    put("disabled", false)
+                },
+                tok
+            )
+        }
+        dirCache.clear()
+        syncManager.syncIfSignedInAsync()
+    }
+
+    suspend fun update115Cookie(
+        item: MediaStorageItem,
+        newCookie: String,
+        source: String? = null
+    ) {
+        val additionObj = runCatching { JSONObject(item.additionJson) }.getOrElse { JSONObject() }
+        additionObj.put("cookie", newCookie.trim().trimEnd(';').trim())
+        additionObj.put("qrcode_token", "")
+        if (!source.isNullOrBlank()) {
+            additionObj.put("qrcode_source", source.trim().lowercase())
+        } else if (!additionObj.has("qrcode_source")) {
+            additionObj.put("qrcode_source", "tv")
+        }
+        if (!additionObj.has("page_size")) additionObj.put("page_size", 1000)
+        if (!additionObj.has("limit_rate")) additionObj.put("limit_rate", 2)
+        if (!additionObj.has("root_folder_id")) additionObj.put("root_folder_id", "0")
+        withToken { tok ->
+            OpenListClient.postJson(
+                "admin/storage/update",
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("mount_path", item.mountPath)
+                    put("driver", item.driver)
+                    put("order", item.order)
+                    put("cache_expiration", 30)
+                    put("addition", additionObj.toString())
+                    put("remark", item.remark)
+                    put("disabled", false)
+                    put("web_proxy", true)
+                    put("webdav_policy", "native_proxy")
+                    put("enable_sign", item.enableSign)
+                },
+                tok
+            )
+            if (item.disabled) {
+                runCatching { OpenListClient.postJson("admin/storage/enable?id=${item.id}", JSONObject(), tok) }
+            }
+        }
+        dirCache.clear()
+        syncManager.syncIfSignedInAsync()
+    }
+
     suspend fun addQuarkStorage(
         mountPath: String,
         cookie: String,

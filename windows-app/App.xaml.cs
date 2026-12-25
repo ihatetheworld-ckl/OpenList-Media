@@ -13,6 +13,7 @@ public partial class App : Application
     public static MpvPlayerService Player { get; private set; } = null!;
     public static LanCastService Cast { get; private set; } = null!;
     public static QuarkQrLoginService QuarkQr { get; private set; } = null!;
+    public static OneOneFiveQrLoginService OneOneFiveQr { get; private set; } = null!;
     public static LocalApiBridgeServer BridgeServer { get; private set; } = null!;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -30,7 +31,8 @@ public partial class App : Application
         Player = new MpvPlayerService(Paths, Backend, Subtitles, CloudSync);
         Cast = new LanCastService(Backend, Subtitles, CloudSync, Player);
         QuarkQr = new QuarkQrLoginService(Backend, CloudSync);
-        BridgeServer = new LocalApiBridgeServer(Paths, Backend, CloudSync, Subtitles, Player, Cast, QuarkQr);
+        OneOneFiveQr = new OneOneFiveQrLoginService(Backend, CloudSync);
+        BridgeServer = new LocalApiBridgeServer(Paths, Backend, CloudSync, Subtitles, Player, Cast, QuarkQr, OneOneFiveQr);
 
         BridgeServer.Start();
         _ = Task.Run(async () =>
@@ -42,6 +44,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        try { OneOneFiveQr?.StopSession(); } catch { }
         try { Cast?.StopCasting(); } catch { }
         try { BridgeServer?.Stop(); } catch { }
         try { Backend?.StopManagedBackend(); } catch { }

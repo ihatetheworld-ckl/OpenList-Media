@@ -328,13 +328,15 @@ final class MPVMetalViewController: UIViewController {
         case .tv4kHigh:
             chunkSize = 4 * 1024 * 1024; maxChunks = 8; prefetchAhead = 4 // 32 MB
         }
+        let is115 = OpenListClient.is115Playback(path: targetItem.videoPath, rawURL: targetItem.videoURL)
+        let effectivePrefetch = is115 ? min(prefetchAhead, 2) : prefetchAhead
         let proxy = TVLocalPlaybackProxy(
             upstreamURL: targetItem.videoURL,
             fileSize: targetItem.fileSize,
             fileName: targetItem.title,
             chunkSize: chunkSize,
             maxChunks: maxChunks,
-            prefetchAhead: prefetchAhead
+            prefetchAhead: effectivePrefetch
         )
         self.localProxy = proxy
         Task.detached(priority: .userInitiated) { [weak self] in

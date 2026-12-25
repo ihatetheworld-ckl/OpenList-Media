@@ -239,9 +239,16 @@ class MpvPlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         instance.observeProperty("hwdec-current", MPVLib.MpvFormat.MPV_FORMAT_STRING)
         instance.observeProperty("track-list", MPVLib.MpvFormat.MPV_FORMAT_STRING)
 
+        val is115 = videoPath.trim().lowercase().let { it.startsWith("/115") || it.contains("/115-") } ||
+            videoUrl.lowercase().let { it.contains("115cdn.net") || it.contains("115.com") }
         val playUrl = if (fileSize > 0L) {
             runCatching {
-                LocalPlaybackProxy(videoUrl, fileSize, title).also { localProxy = it }.start()
+                LocalPlaybackProxy(
+                    upstreamUrl = videoUrl,
+                    fileSize = fileSize,
+                    fileName = title,
+                    prefetchAhead = if (is115) 2 else 4
+                ).also { localProxy = it }.start()
             }.getOrDefault(videoUrl)
         } else {
             videoUrl

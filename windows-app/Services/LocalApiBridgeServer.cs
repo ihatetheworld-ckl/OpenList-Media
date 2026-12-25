@@ -17,6 +17,7 @@ public sealed class LocalApiBridgeServer
     private readonly MpvPlayerService _player;
     private readonly LanCastService _cast;
     private readonly QuarkQrLoginService _quark;
+    private readonly OneOneFiveQrLoginService _oneOneFive;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -30,7 +31,8 @@ public sealed class LocalApiBridgeServer
         SubtitleNormalizerService subtitles,
         MpvPlayerService player,
         LanCastService cast,
-        QuarkQrLoginService quark)
+        QuarkQrLoginService quark,
+        OneOneFiveQrLoginService oneOneFive)
     {
         _paths = paths;
         _backend = backend;
@@ -39,6 +41,7 @@ public sealed class LocalApiBridgeServer
         _player = player;
         _cast = cast;
         _quark = quark;
+        _oneOneFive = oneOneFive;
     }
 
     public void Start()
@@ -328,6 +331,40 @@ public sealed class LocalApiBridgeServer
             case "/api/win/quark/poll":
             {
                 var state = await _quark.PollAsync();
+                await WriteJsonAsync(res, 200, state);
+                return;
+            }
+
+            case "/api/win/115/start" when method == "POST":
+            {
+                var body = await ReadJsonBodyAsync(req);
+                var mountPath = body?["mountPath"]?.GetValue<string>() ?? "/115-Cloud";
+                var source = body?["source"]?.GetValue<string>() ?? "tv";
+                var state = await _oneOneFive.StartQrSessionAsync(mountPath, source);
+                await WriteJsonAsync(res, 200, state);
+                return;
+            }
+
+            case "/api/win/115/poll":
+            {
+                await WriteJsonAsync(res, 200, _oneOneFive.PollSnapshot());
+                return;
+            }
+
+            case "/api/win/115/stop" when method == "POST":
+            {
+                _oneOneFive.StopSession();
+                await WriteJsonAsync(res, 200, _oneOneFive.PollSnapshot());
+                return;
+            }
+
+            case "/api/win/115/cookie" when method == "POST":
+            {
+                var body = await ReadJsonBodyAsync(req);
+                var mountPath = body?["mountPath"]?.GetValue<string>() ?? "/115-Cloud";
+                var cookie = body?["cookie"]?.GetValue<string>() ?? "";
+                var source = body?["source"]?.GetValue<string>() ?? "tv";
+                var state = await _oneOneFive.SaveManualCookieAsync(mountPath, cookie, source);
                 await WriteJsonAsync(res, 200, state);
                 return;
             }

@@ -436,21 +436,31 @@ public sealed class OpenListBackendService
         return list;
     }
 
+    public static bool Is115Playback(string path, string? rawUrl)
+    {
+        var p = (path ?? "").Trim().ToLowerInvariant();
+        if (p.StartsWith("/115") || p.Contains("/115-")) return true;
+        var u = (rawUrl ?? "").ToLowerInvariant();
+        return u.Contains("115cdn.net") || u.Contains("115.com");
+    }
+
     public string BuildOriginalUrl(string path, OpenListFileDetails details)
     {
+        var is115 = Is115Playback(path, details.RawUrl);
         if (!string.IsNullOrEmpty(details.RawUrl) &&
             Uri.TryCreate(details.RawUrl, UriKind.Absolute, out var rawUri) &&
             rawUri.Scheme == "http" &&
             (rawUri.Host == "127.0.0.1" || rawUri.Host == "localhost") &&
             rawUri.Port == 5244 &&
-            (rawUri.AbsolutePath.StartsWith("/p/") || rawUri.AbsolutePath.StartsWith("/d/")))
+            (rawUri.AbsolutePath.StartsWith("/p/") || (!is115 && rawUri.AbsolutePath.StartsWith("/d/"))))
         {
             return details.RawUrl;
         }
 
         var normalized = path.StartsWith('/') ? path : "/" + path;
         var encoded = string.Join("/", normalized.Split('/').Select(Uri.EscapeDataString));
-        var url = $"{Origin}/d{encoded}";
+        var route = is115 ? "/p" : "/d";
+        var url = $"{Origin}{route}{encoded}";
         if (!string.IsNullOrEmpty(details.Sign))
             url += $"?sign={Uri.EscapeDataString(details.Sign)}";
         return url;

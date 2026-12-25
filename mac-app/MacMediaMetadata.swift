@@ -96,6 +96,29 @@ final class MacPosterImageCache {
         return diskDir.appendingPathComponent("\(name).img")
     }
 
+    func loadData(relativePath: String, baseURL: String) async -> (Data, String)? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let diskURL = diskFileURL(for: trimmed)
+        if let data = try? Data(contentsOf: diskURL), !data.isEmpty {
+            return (data, "image/jpeg")
+        }
+        let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let urlStr = trimmed.hasPrefix("http") ? trimmed : "\(cleanBase)\(trimmed.hasPrefix("/") ? "" : "/")\(trimmed)"
+        guard let url = URL(string: urlStr) else { return nil }
+        do {
+            let (data, resp) = try await session.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else {
+                return nil
+            }
+            try? data.write(to: diskURL, options: .atomic)
+            let ct = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
+            return (data, ct)
+        } catch {
+            return nil
+        }
+    }
+
     func load(relativePath: String, baseURL: String) async -> NSImage? {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -434,6 +457,45 @@ final class MacMediaMetadataStore: ObservableObject {
         struct Resp: Decodable { let results: [MediaSearchCandidate] }
         let resp: Resp = try await workerJSON(method: "GET", path: "/v1/meta/search?q=\(encoded)", body: nil)
         return resp.results
+    }
+
+    func scrapeForBridge(
+        path: String,
+        name: String,
+        isDir: Bool,
+        children: [String],
+        force: Bool,
+        parentName: String?,
+        parentType: String?,
+        parentCollectionId: Int?
+    ) async -> MediaMetadata? {
+        let norm = MacCloudSyncManager.normalizeLibraryPath(path)
+        if !force, let cached = itemsByPath[norm] {
+            return cached
+        }
+        let sync = MacCloudSyncManager.shared
+        guard sync.isSignedIn, !sync.bearerToken.isEmpty else { return nil }
+
+        var body: [String: Any] = [
+            "name": name,
+            "is_dir": isDir,
+            "children": Array(children.prefix(8)),
+            "force": force,
+        ]
+        if let parentName, !parentName.isEmpty { body["parent_name"] = parentName }
+        if let parentType, !parentType.isEmpty { body["parent_type"] = parentType }
+        if let cid = parentCollectionId, cid > 0 { body["parent_collection_id"] = cid }
+        if let ov = sync.mediaOverrides[norm] {
+            body["override"] = ["media_type": ov.media_type, "tmdb_id": ov.tmdb_id]
+        }
+        do {
+            let meta: MediaMetadata = try await workerJSON(method: "POST", path: "/v1/meta/scrape", body: body)
+            itemsByPath[norm] = meta
+            saveCache()
+            return meta
+        } catch {
+            return nil
+        }
     }
 
     private func workerJSON<T: Decodable>(method: String, path: String, body: [String: Any]?) async throws -> T {

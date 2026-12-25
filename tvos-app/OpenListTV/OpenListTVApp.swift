@@ -25,11 +25,19 @@ struct OpenListTVApp: App {
             if phase == .active {
                 Task {
                     try? await server.ensureRunning()
+                    let beforeRev = sync.storageSyncRevision
                     await sync.syncIfSignedIn()
-                    if store.libraryItems.isEmpty {
-                        await store.discoverLibraryRoot()
+                    if sync.storageSyncRevision != beforeRev || store.libraryItems.isEmpty {
+                        await store.discoverLibraryRoot(forceRefresh: sync.storageSyncRevision != beforeRev)
+                        await store.loadStorages(silentIfCached: true)
                     }
                 }
+            }
+        }
+        .onChange(of: sync.storageSyncRevision) { _ in
+            Task {
+                await store.loadStorages(silentIfCached: true)
+                await store.discoverLibraryRoot(forceRefresh: true)
             }
         }
     }

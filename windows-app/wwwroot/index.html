@@ -219,6 +219,41 @@
     </div>
   </div>
 
+  <!-- 115 Cloud QR Modal -->
+  <div class="modal-backdrop hidden" id="oneOneFiveModal">
+    <div class="modal-card narrow">
+      <div class="modal-header">
+        <h3>115 网盘扫码登录</h3>
+        <button class="icon-btn subtle" id="closeOofModal">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body center">
+        <div class="input-row full">
+          <input type="text" id="oofMountInput" value="/115-Cloud" placeholder="挂载路径，如 /115-Cloud" />
+          <button class="btn-secondary small" id="btnOofRefresh">刷新</button>
+        </div>
+        <div class="qr-channel-row">
+          <label for="oofSourceSelect">防互踢通道</label>
+          <select class="select-control" id="oofSourceSelect">
+            <option value="tv" selected>电视端 (TV · 推荐)</option>
+            <option value="alipaymini">支付宝小程序</option>
+            <option value="wechatmini">微信小程序</option>
+            <option value="linux">Linux 端</option>
+            <option value="web">网页端</option>
+          </select>
+        </div>
+        <div class="qr-box" id="oofQrBox">加载中…</div>
+        <div class="qr-status" id="oofQrStatus">正在获取 115 二维码…</div>
+        <details class="qr-manual-details">
+          <summary>高级：手动粘贴 Cookie</summary>
+          <textarea id="oofManualCookie" rows="3" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea>
+          <button class="btn-secondary small" id="btnOofSaveCookie">使用 Cookie 保存并同步</button>
+        </details>
+      </div>
+    </div>
+  </div>
+
   <!-- Apple TV Style Cast Remote Modal -->
   <div class="modal-backdrop hidden" id="castModal">
     <div class="modal-card cast-modal">

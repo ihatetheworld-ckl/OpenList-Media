@@ -50,6 +50,7 @@ data class SyncUiState(
     val email: String = "",
     val serverUrl: String = CloudSyncManager.DEFAULT_SERVER_URL,
     val lastRevision: Int = 0,
+    val storageSyncRevision: Int = 0,
     val lastSyncTimeSec: Long? = null,
     val isSyncing: Boolean = false,
     val statusMessage: String = "未登录云同步",
@@ -496,16 +497,18 @@ class CloudSyncManager private constructor(private val appContext: Context) {
 
                 if (mode == SyncMode.PULL_FORCE) {
                     require(remotePayload != null) { "云端暂无配置快照可拉取" }
-                    applyStoragesToLocal(remotePayload.storages, localStorages, adminToken)
+                    val mutatedPull = applyStoragesToLocal(remotePayload.storages, localStorages, adminToken)
                     remotePayload.settings["sign_all"]?.let { saveLocalSetting("sign_all", it, adminToken) }
                     applySyncedLibrarySettings(remotePayload.settings, remotePayload.updatedAt)
                     playbackProgress = remotePayload.playbackProgress.toMutableMap()
-                    knownMounts = remotePayload.storages.map { it.mountPath }.toMutableList()
+                    val verifiedPull = runCatching { fetchLocalStorages(adminToken).map { it.second.mountPath } }.getOrNull()
+                    knownMounts = (verifiedPull ?: remotePayload.storages.map { it.mountPath }).toMutableList()
                     deletedMounts = remotePayload.deletedMounts.toMutableMap()
                     savePersistedState(remote.revision, now)
                     _state.value = _state.value.copy(
                         isSyncing = false,
                         lastRevision = remote.revision,
+                        storageSyncRevision = if (mutatedPull) _state.value.storageSyncRevision + 1 else _state.value.storageSyncRevision,
                         lastSyncTimeSec = now,
                         statusMessage = "已拉取云端配置 (#${remote.revision})",
                         playbackProgress = playbackProgress.toMap(),
@@ -548,7 +551,7 @@ class CloudSyncManager private constructor(private val appContext: Context) {
                     )
                 }
 
-                applyStoragesToLocal(merged.storages, localStorages, adminToken)
+                val mutated = applyStoragesToLocal(merged.storages, localStorages, adminToken)
                 merged.settings["sign_all"]?.let {
                     if (it != localSignAll) saveLocalSetting("sign_all", it, adminToken)
                 }
@@ -570,13 +573,17 @@ class CloudSyncManager private constructor(private val appContext: Context) {
 
                 applySyncedLibrarySettings(finalPayload.settings, now)
                 playbackProgress = finalPayload.playbackProgress.toMutableMap()
-                knownMounts = finalPayload.storages.map { it.mountPath }.toMutableList()
+                val verifiedMounts = if (mutated) {
+                    runCatching { fetchLocalStorages(adminToken).map { it.second.mountPath } }.getOrNull()
+                } else null
+                knownMounts = (verifiedMounts ?: finalPayload.storages.map { it.mountPath }).toMutableList()
                 deletedMounts = finalPayload.deletedMounts.toMutableMap()
                 savePersistedState(finalRev, now)
 
                 _state.value = _state.value.copy(
                     isSyncing = false,
                     lastRevision = finalRev,
+                    storageSyncRevision = if (mutated) _state.value.storageSyncRevision + 1 else _state.value.storageSyncRevision,
                     lastSyncTimeSec = now,
                     statusMessage = "已同步 (#$finalRev)",
                     playbackProgress = playbackProgress.toMap(),
@@ -750,13 +757,16 @@ class CloudSyncManager private constructor(private val appContext: Context) {
         desired: List<SyncStorageRecord>,
         current: List<Pair<Int, SyncStorageRecord>>,
         adminToken: String
-    ) {
+    ): Boolean {
         val currentByPath = current.associateBy { it.second.mountPath }
         val desiredPaths = desired.map { it.mountPath }.toSet()
+        var mutated = false
 
         for ((id, rec) in current) {
             if (!desiredPaths.contains(rec.mountPath)) {
-                runCatching { OpenListClient.postJson("admin/storage/delete?id=$id", JSONObject(), adminToken) }
+                if (runCatching { OpenListClient.postJson("admin/storage/delete?id=$id", JSONObject(), adminToken) }.isSuccess) {
+                    mutated = true
+                }
             }
         }
         for (target in desired) {
@@ -764,16 +774,23 @@ class CloudSyncManager private constructor(private val appContext: Context) {
             if (existing != null) {
                 val (id, oldRec) = existing
                 if (oldRec.contentSignature() != target.contentSignature()) {
-                    runCatching { OpenListClient.postJson("admin/storage/update", target.toOpenListPayload(id), adminToken) }
+                    if (runCatching { OpenListClient.postJson("admin/storage/update", target.toOpenListPayload(id), adminToken) }.isSuccess) {
+                        mutated = true
+                    }
                     if (oldRec.disabled != target.disabled) {
                         val action = if (target.disabled) "disable" else "enable"
-                        runCatching { OpenListClient.postJson("admin/storage/$action?id=$id", JSONObject(), adminToken) }
+                        if (runCatching { OpenListClient.postJson("admin/storage/$action?id=$id", JSONObject(), adminToken) }.isSuccess) {
+                            mutated = true
+                        }
                     }
                 }
             } else {
-                runCatching { OpenListClient.postJson("admin/storage/create", target.toOpenListPayload(0), adminToken) }
+                if (runCatching { OpenListClient.postJson("admin/storage/create", target.toOpenListPayload(0), adminToken) }.isSuccess) {
+                    mutated = true
+                }
             }
         }
+        return mutated
     }
 
     private fun fetchLocalSetting(key: String, adminToken: String): String? = runCatching {

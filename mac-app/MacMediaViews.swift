@@ -106,6 +106,10 @@ final class MacMediaLibraryStore: ObservableObject {
         }
     }
 
+    func invalidateCachesForSync() {
+        directoryCache.removeAll()
+    }
+
     func discoverLibraryRoot(forceRefresh: Bool = false) async {
         isLoadingLibrary = true
         libraryError = nil
@@ -120,7 +124,7 @@ final class MacMediaLibraryStore: ObservableObject {
                 for folderPath in customFolders {
                     let norm = MacCloudSyncManager.normalizeLibraryPath(folderPath)
                     let last = (norm as NSString).lastPathComponent
-                    let folderTitle = last.isEmpty ? norm : last
+                    let folderTitle = customFolders.count > 1 ? norm : (last.isEmpty ? norm : last)
                     do {
                         let entries = try await listDirectory(path: norm, forceRefresh: forceRefresh)
                         let sorted = sortItems(entries)
@@ -139,7 +143,7 @@ final class MacMediaLibraryStore: ObservableObject {
             isUsingCustomLibraryFolders = false
             let rootEntries = try await listDirectory(path: "/", forceRefresh: forceRefresh)
             var chosen = "/"
-            if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir }) {
+            if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir && $0.name == "115-Cloud" }) ?? rootEntries.first(where: { $0.isDir }) {
                 chosen = quark.path
                 let sub = (try? await listDirectory(path: quark.path, forceRefresh: forceRefresh)) ?? []
                 if let mediaDir = sub.first(where: {
@@ -332,6 +336,77 @@ final class MacMediaLibraryStore: ObservableObject {
         } catch {
             alertMessage = "读取云盘片源失败：\(error.localizedDescription)"
         }
+    }
+
+    func add115Storage(mountPath: String, cookie: String, source: String = "tv") async throws {
+        let rawMount = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMount = rawMount.isEmpty ? "/115-Cloud" : (rawMount.hasPrefix("/") ? rawMount : "/\(rawMount)")
+        let cleanSource = source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "tv" : source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let additionObj: [String: Any] = [
+            "cookie": cookie.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ";")),
+            "qrcode_token": "",
+            "qrcode_source": cleanSource,
+            "page_size": 1000,
+            "limit_rate": 2,
+            "root_folder_id": "0",
+        ]
+        let additionStr = String(data: try JSONSerialization.data(withJSONObject: additionObj), encoding: .utf8) ?? "{}"
+        let body: [String: Any] = [
+            "mount_path": normalizedMount,
+            "order": storages.count,
+            "driver": "115 Cloud",
+            "cache_expiration": 30,
+            "addition": additionStr,
+            "web_proxy": true,
+            "webdav_policy": "native_proxy",
+            "disabled": false,
+        ]
+        let token = try await adminToken()
+        try await postVoid("admin/storage/create", body: body, token: token)
+        directoryCache.removeAll()
+        await loadStorages()
+        await discoverLibraryRoot(forceRefresh: true)
+        await MacCloudSyncManager.shared.syncIfSignedIn()
+    }
+
+    func update115Cookie(_ storage: MacManagedStorage, newCookie: String, source: String? = nil) async throws {
+        var additionDict: [String: Any] = [:]
+        if let raw = storage.addition.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+            additionDict = parsed
+        }
+        additionDict["cookie"] = newCookie.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ";"))
+        additionDict["qrcode_token"] = ""
+        if let source, !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            additionDict["qrcode_source"] = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if additionDict["qrcode_source"] == nil {
+            additionDict["qrcode_source"] = "tv"
+        }
+        if additionDict["page_size"] == nil { additionDict["page_size"] = 1000 }
+        if additionDict["limit_rate"] == nil { additionDict["limit_rate"] = 2 }
+        if additionDict["root_folder_id"] == nil { additionDict["root_folder_id"] = "0" }
+        let additionStr = String(data: try JSONSerialization.data(withJSONObject: additionDict), encoding: .utf8) ?? storage.addition
+        let body: [String: Any] = [
+            "id": storage.id,
+            "mount_path": storage.mountPath,
+            "order": storage.order,
+            "driver": storage.driver,
+            "cache_expiration": 30,
+            "addition": additionStr,
+            "remark": storage.remark,
+            "disabled": false,
+            "web_proxy": true,
+            "webdav_policy": "native_proxy",
+        ]
+        let token = try await adminToken()
+        try await postVoid("admin/storage/update", body: body, token: token)
+        if storage.disabled {
+            try? await postVoid("admin/storage/enable?id=\(storage.id)", body: [:], token: token)
+        }
+        directoryCache.removeAll()
+        await loadStorages()
+        await discoverLibraryRoot(forceRefresh: true)
+        await MacCloudSyncManager.shared.syncIfSignedIn()
     }
 
     func addQuarkStorage(mountPath: String, cookie: String) async throws {
@@ -575,7 +650,20 @@ struct MacMainMediaRootView: View {
             guard backend.isReady, sync.isSignedIn, Date().timeIntervalSince(lastForegroundSync) >= 8 else { return }
             lastForegroundSync = Date()
             Task {
+                let beforeRev = sync.storageSyncRevision
                 await sync.syncIfSignedIn()
+                if sync.storageSyncRevision != beforeRev {
+                    store.invalidateCachesForSync()
+                    await store.loadStorages()
+                    await store.discoverLibraryRoot(forceRefresh: true)
+                }
+            }
+        }
+        .onChange(of: sync.storageSyncRevision) { _, _ in
+            store.invalidateCachesForSync()
+            Task {
+                await store.loadStorages()
+                await store.discoverLibraryRoot(forceRefresh: true)
             }
         }
         .sheet(item: $store.activeCastItem) { castItem in
@@ -1151,6 +1239,9 @@ struct MacDirectoryBrowserView: View {
             if isLoading && items.isEmpty { ProgressView("加载目录…") }
         }
         .task(id: path) { await load(force: false) }
+        .onChange(of: sync.storageSyncRevision) { _, _ in
+            Task { await load(force: true) }
+        }
     }
 
     private func load(force: Bool) async {
@@ -1347,7 +1438,7 @@ struct MacAccountTabView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if st.driver == "Quark" {
+                        if st.driver == "Quark" || st.driver == "115 Cloud" {
                             Button("扫码更新授权") { editingStorage = st }
                         }
                         Button(st.disabled ? "启用" : "停用") {
@@ -1759,12 +1850,323 @@ private struct MacQuarkQRCodePanel: View {
     }
 }
 
+private enum Mac115LoginSource: String, CaseIterable, Identifiable {
+    case tv
+    case alipaymini
+    case wechatmini
+    case linux
+    case web
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .tv: return "电视端 (TV · 推荐)"
+        case .alipaymini: return "支付宝小程序"
+        case .wechatmini: return "微信小程序"
+        case .linux: return "Linux 端"
+        case .web: return "网页端"
+        }
+    }
+}
+
+@MainActor
+private final class Mac115QRLoginController: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case loadingQR
+        case waitingScan
+        case scannedWaitingConfirm
+        case exchangingCookie
+        case succeeded(nickname: String?)
+        case expired
+        case failed(String)
+    }
+
+    @Published var phase: Phase = .idle
+    @Published var qrImage: NSImage?
+
+    private var pollTask: Task<Void, Never>?
+    private let ciContext = CIContext()
+    private let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private let qrSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 40
+        cfg.timeoutIntervalForResource = 50
+        return URLSession(configuration: cfg)
+    }()
+
+    func start(source: Mac115LoginSource, onCookieCaptured: @escaping @MainActor (String, String?) async -> Void) {
+        stop()
+        phase = .loadingQR
+        qrImage = nil
+
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await self.fetchToken()
+                guard !Task.isCancelled else { return }
+                self.qrImage = self.renderQRImage(token.qrcode)
+                self.phase = .waitingScan
+
+                let deadline = Date().addingTimeInterval(300)
+                while !Task.isCancelled && Date() < deadline {
+                    let poll = try await self.pollStatus(token: token)
+                    guard !Task.isCancelled else { return }
+                    switch poll {
+                    case .waiting:
+                        self.phase = .waitingScan
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                    case .scanned:
+                        self.phase = .scannedWaitingConfirm
+                        try await Task.sleep(nanoseconds: 800_000_000)
+                    case .expired:
+                        self.phase = .expired
+                        return
+                    case .confirmed:
+                        self.phase = .exchangingCookie
+                        let (cookie, nickname) = try await self.exchangeCookie(uid: token.uid, source: source)
+                        guard !Task.isCancelled else { return }
+                        self.phase = .succeeded(nickname: nickname)
+                        await onCookieCaptured(cookie, nickname)
+                        return
+                    }
+                }
+                if !Task.isCancelled { self.phase = .expired }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled {
+                    self.phase = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private struct TokenInfo {
+        let uid: String
+        let time: String
+        let sign: String
+        let qrcode: String
+    }
+
+    private enum PollOutcome {
+        case waiting, scanned, confirmed, expired
+    }
+
+    private func isStateOK(_ obj: [String: Any]) -> Bool {
+        if let b = obj["state"] as? Bool { return b }
+        if let i = obj["state"] as? Int { return i == 1 }
+        if let n = obj["state"] as? NSNumber { return n.intValue == 1 }
+        if let s = obj["state"] as? String { return s == "1" || s.lowercased() == "true" }
+        return false
+    }
+
+    private func fetchToken() async throws -> TokenInfo {
+        let url = URL(string: "https://qrcodeapi.115.com/api/1.0/web/1.0/token")!
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await qrSession.data(for: req)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              isStateOK(json),
+              let body = json["data"] as? [String: Any],
+              let uid = body["uid"] as? String, !uid.isEmpty,
+              let sign = body["sign"] as? String, !sign.isEmpty,
+              let qrcode = body["qrcode"] as? String, !qrcode.isEmpty else {
+            throw NSError(domain: "OneOneFiveQR", code: 1, userInfo: [NSLocalizedDescriptionKey: "获取 115 登录二维码失败。"])
+        }
+        let timeStr: String
+        if let t = body["time"] as? String { timeStr = t }
+        else if let n = body["time"] as? NSNumber { timeStr = n.stringValue }
+        else { throw NSError(domain: "OneOneFiveQR", code: 1, userInfo: [NSLocalizedDescriptionKey: "115 二维码缺少时间戳。"]) }
+        return TokenInfo(uid: uid, time: timeStr, sign: sign, qrcode: qrcode)
+    }
+
+    private func pollStatus(token: TokenInfo) async throws -> PollOutcome {
+        var comps = URLComponents(string: "https://qrcodeapi.115.com/get/status/")!
+        comps.queryItems = [
+            URLQueryItem(name: "uid", value: token.uid),
+            URLQueryItem(name: "time", value: token.time),
+            URLQueryItem(name: "sign", value: token.sign),
+        ]
+        var req = URLRequest(url: comps.url!, timeoutInterval: 35)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://115.com/", forHTTPHeaderField: "Referer")
+
+        let data: Data
+        do {
+            (data, _) = try await qrSession.data(for: req)
+        } catch let urlErr as URLError where urlErr.code == .timedOut {
+            return .waiting
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .waiting }
+        let code = (json["code"] as? NSNumber)?.intValue ?? 0
+        if !isStateOK(json) || code == 40199002 { return .expired }
+        guard let body = json["data"] as? [String: Any],
+              let status = (body["status"] as? NSNumber)?.intValue else { return .waiting }
+        switch status {
+        case 0: return .waiting
+        case 1: return .scanned
+        case 2: return .confirmed
+        case -1, -2: return .expired
+        default: return .waiting
+        }
+    }
+
+    private func exchangeCookie(uid: String, source: Mac115LoginSource) async throws -> (String, String?) {
+        let url = URL(string: "https://passportapi.115.com/app/1.0/\(source.rawValue)/1.0/login/qrcode")!
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://115.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://115.com/", forHTTPHeaderField: "Referer")
+        let encoded = uid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? uid
+        req.httpBody = Data("account=\(encoded)".utf8)
+
+        let (data, response) = try await qrSession.data(for: req)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              isStateOK(json) else {
+            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String
+            throw NSError(domain: "OneOneFiveQR", code: 2, userInfo: [NSLocalizedDescriptionKey: msg ?? "115 登录票据兑换失败。"])
+        }
+        let body = json["data"] as? [String: Any]
+        let nick = (body?["user_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        var cookieMap: [String: String] = [:]
+        if let ckDict = body?["cookie"] as? [String: Any] {
+            for (k, v) in ckDict {
+                let s = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !k.isEmpty && !s.isEmpty { cookieMap[k] = s }
+            }
+        }
+        if cookieMap.isEmpty,
+           let httpResp = response as? HTTPURLResponse,
+           let headerFields = httpResp.allHeaderFields as? [String: String],
+           let respURL = httpResp.url {
+            for c in HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL) {
+                if !c.name.isEmpty && !c.value.isEmpty { cookieMap[c.name] = c.value }
+            }
+        }
+        let upperKeys = Set(cookieMap.keys.map { $0.uppercased() })
+        guard upperKeys.contains("UID"), upperKeys.contains("CID"), upperKeys.contains("SEID") else {
+            throw NSError(domain: "OneOneFiveQR", code: 3, userInfo: [NSLocalizedDescriptionKey: "未获取到完整的 115 Cookie（缺少 UID/CID/SEID），请刷新重试。"])
+        }
+        let priority = ["UID", "CID", "SEID", "KID"]
+        var parts: [String] = []
+        var used: Set<String> = []
+        for pk in priority {
+            if let hit = cookieMap.first(where: { $0.key.uppercased() == pk }) {
+                parts.append("\(pk)=\(hit.value)")
+                used.insert(hit.key)
+            }
+        }
+        for (k, v) in cookieMap.sorted(by: { $0.key < $1.key }) where !used.contains(k) {
+            parts.append("\(k)=\(v)")
+        }
+        return (parts.joined(separator: "; "), nick)
+    }
+
+    private func renderQRImage(_ text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 200, height: 200))
+    }
+}
+
+private struct Mac115QRCodePanel: View {
+    @ObservedObject var qr: Mac115QRLoginController
+    @Binding var source: Mac115LoginSource
+    let onRefresh: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Picker("防互踢通道", selection: $source) {
+                ForEach(Mac115LoginSource.allCases) { item in
+                    Text(item.label).tag(item)
+                }
+            }
+            .frame(maxWidth: 320)
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 196, height: 196)
+                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+
+                if let image = qr.qrImage {
+                    Image(nsImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 172, height: 172)
+                        .opacity(qr.phase == .expired ? 0.18 : 1.0)
+                } else if qr.phase == .loadingQR {
+                    ProgressView("生成二维码…")
+                } else {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.gray)
+                }
+
+                if qr.phase == .expired {
+                    Button("点击刷新") { onRefresh() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+
+            switch qr.phase {
+            case .idle, .loadingQR:
+                Text("正在获取 115 登录二维码…").font(.caption).foregroundStyle(.secondary)
+            case .waitingScan:
+                Text("请使用 115 App 扫描二维码（登录成功后自动配置并同步）").font(.caption).foregroundStyle(.secondary)
+            case .scannedWaitingConfirm:
+                Text("已扫码，请在 115 App 上点击确认登录").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+            case .exchangingCookie:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("已扫码，正在自动读取登录态并保存…").font(.caption).foregroundStyle(Color.accentColor)
+                }
+            case .succeeded(let nick):
+                Text(nick.map { "已授权账号「\($0)」，正在同步片源…" } ?? "授权成功，正在保存并同步…")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.green)
+            case .expired:
+                Text("二维码已过期，请刷新重试").font(.caption).foregroundStyle(.orange)
+            case .failed(let msg):
+                Text(msg).font(.caption).foregroundStyle(.red)
+            }
+
+            Button("刷新二维码") { onRefresh() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 private struct MacAddStorageSheet: View {
+    enum Kind: String, CaseIterable {
+        case quark = "夸克网盘"
+        case cloud115 = "115 网盘"
+        case webdav = "WebDAV"
+    }
+
     @ObservedObject var store: MacMediaLibraryStore
     @StateObject private var qr = MacQuarkQRLoginController()
+    @StateObject private var qr115 = Mac115QRLoginController()
     @Environment(\.dismiss) private var dismiss
 
-    @State private var isWebDAV = false
+    @State private var kind: Kind = .quark
+    @State private var source115: Mac115LoginSource = .tv
     @State private var mountPath = "/Quark-Web"
     @State private var showManualCookie = false
     @State private var cookie = ""
@@ -1777,14 +2179,15 @@ private struct MacAddStorageSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("添加云盘片源").font(.title3.bold())
-            Picker("类型", selection: $isWebDAV) {
-                Text("夸克网盘").tag(false)
-                Text("WebDAV").tag(true)
+            Picker("类型", selection: $kind) {
+                ForEach(Kind.allCases, id: \.self) { k in
+                    Text(k.rawValue).tag(k)
+                }
             }
             .pickerStyle(.segmented)
-            TextField("挂载路径（例如 /Quark-Web）", text: $mountPath)
+            TextField("挂载路径（例如 /Quark-Web 或 /115-Cloud）", text: $mountPath)
 
-            if !isWebDAV {
+            if kind == .quark {
                 MacQuarkQRCodePanel(qr: qr) {
                     startQRFlow()
                 }
@@ -1794,6 +2197,21 @@ private struct MacAddStorageSheet: View {
                         TextField("粘贴夸克网页版 Cookie", text: $cookie)
                         Button("使用 Cookie 保存并同步") {
                             saveManualQuark()
+                        }
+                        .disabled(busy || mountPath.isEmpty || cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(.top, 6)
+                }
+            } else if kind == .cloud115 {
+                Mac115QRCodePanel(qr: qr115, source: $source115) {
+                    start115QRFlow()
+                }
+
+                DisclosureGroup("高级：手动粘贴 Cookie", isExpanded: $showManualCookie) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("UID=...; CID=...; SEID=...; KID=...", text: $cookie)
+                        Button("使用 Cookie 保存并同步") {
+                            saveManual115()
                         }
                         .disabled(busy || mountPath.isEmpty || cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -1810,10 +2228,11 @@ private struct MacAddStorageSheet: View {
             HStack {
                 Button("取消") {
                     qr.stop()
+                    qr115.stop()
                     dismiss()
                 }
                 Spacer()
-                if isWebDAV {
+                if kind == .webdav {
                     Button("保存并同步") {
                         saveWebDAV()
                     }
@@ -1823,20 +2242,45 @@ private struct MacAddStorageSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 460)
+        .frame(width: 480)
         .onAppear {
             if store.storages.contains(where: { $0.mountPath == "/Quark-Web" }) {
                 mountPath = "/Quark-2"
             }
-            if !isWebDAV {
+            if kind == .quark {
                 startQRFlow()
             }
         }
-        .onChange(of: isWebDAV) { _, webdav in
-            if webdav { qr.stop() } else { startQRFlow() }
+        .onChange(of: kind) { _, newKind in
+            cookie = ""
+            errMsg = nil
+            switch newKind {
+            case .quark:
+                qr115.stop()
+                if mountPath.hasPrefix("/115") || mountPath == "/WebDAV" {
+                    mountPath = store.storages.contains(where: { $0.mountPath == "/Quark-Web" }) ? "/Quark-2" : "/Quark-Web"
+                }
+                startQRFlow()
+            case .cloud115:
+                qr.stop()
+                if mountPath.hasPrefix("/Quark") || mountPath == "/WebDAV" {
+                    mountPath = store.storages.contains(where: { $0.mountPath == "/115-Cloud" }) ? "/115-Cloud-2" : "/115-Cloud"
+                }
+                start115QRFlow()
+            case .webdav:
+                qr.stop()
+                qr115.stop()
+                if mountPath.hasPrefix("/Quark") || mountPath.hasPrefix("/115") {
+                    mountPath = "/WebDAV"
+                }
+            }
+        }
+        .onChange(of: source115) { _, _ in
+            if kind == .cloud115 { start115QRFlow() }
         }
         .onDisappear {
             qr.stop()
+            qr115.stop()
         }
     }
 
@@ -1854,6 +2298,21 @@ private struct MacAddStorageSheet: View {
         }
     }
 
+    private func start115QRFlow() {
+        errMsg = nil
+        let chosenSource = source115
+        qr115.start(source: chosenSource) { capturedCookie, _ in
+            busy = true
+            defer { busy = false }
+            do {
+                try await store.add115Storage(mountPath: mountPath, cookie: capturedCookie, source: chosenSource.rawValue)
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
+    }
+
     private func saveManualQuark() {
         busy = true
         errMsg = nil
@@ -1862,6 +2321,22 @@ private struct MacAddStorageSheet: View {
             do {
                 try await store.addQuarkStorage(mountPath: mountPath, cookie: cookie)
                 qr.stop()
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveManual115() {
+        busy = true
+        errMsg = nil
+        let chosenSource = source115
+        Task {
+            defer { busy = false }
+            do {
+                try await store.add115Storage(mountPath: mountPath, cookie: cookie, source: chosenSource.rawValue)
+                qr115.stop()
                 dismiss()
             } catch {
                 errMsg = error.localizedDescription
@@ -1888,32 +2363,47 @@ private struct MacEditCookieSheet: View {
     let storage: MacManagedStorage
     @ObservedObject var store: MacMediaLibraryStore
     @StateObject private var qr = MacQuarkQRLoginController()
+    @StateObject private var qr115 = Mac115QRLoginController()
     @Environment(\.dismiss) private var dismiss
 
+    @State private var source115: Mac115LoginSource = .tv
     @State private var showManualCookie = false
     @State private var cookie = ""
     @State private var busy = false
     @State private var errMsg: String?
 
+    private var is115: Bool { storage.driver == "115 Cloud" }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("扫码更新夸克授权 · \(storage.mountPath)").font(.title3.bold())
-            MacQuarkQRCodePanel(qr: qr) {
-                startQRFlow()
+            Text(is115 ? "扫码更新 115 授权 · \(storage.mountPath)" : "扫码更新夸克授权 · \(storage.mountPath)").font(.title3.bold())
+            if is115 {
+                Mac115QRCodePanel(qr: qr115, source: $source115) {
+                    startQRFlow()
+                }
+            } else {
+                MacQuarkQRCodePanel(qr: qr) {
+                    startQRFlow()
+                }
             }
             if let errMsg { Text(errMsg).foregroundStyle(.red).font(.caption) }
 
             DisclosureGroup("高级：手动粘贴 Cookie", isExpanded: $showManualCookie) {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("粘贴新的夸克 Cookie", text: $cookie)
+                    TextField(is115 ? "粘贴新的 115 Cookie" : "粘贴新的夸克 Cookie", text: $cookie)
                     Button("更新并同步") {
                         busy = true
                         errMsg = nil
                         Task {
                             defer { busy = false }
                             do {
-                                try await store.updateQuarkCookie(storage, newCookie: cookie)
-                                qr.stop()
+                                if is115 {
+                                    try await store.update115Cookie(storage, newCookie: cookie, source: source115.rawValue)
+                                    qr115.stop()
+                                } else {
+                                    try await store.updateQuarkCookie(storage, newCookie: cookie)
+                                    qr.stop()
+                                }
                                 dismiss()
                             } catch {
                                 errMsg = error.localizedDescription
@@ -1928,31 +2418,50 @@ private struct MacEditCookieSheet: View {
             HStack {
                 Button("取消") {
                     qr.stop()
+                    qr115.stop()
                     dismiss()
                 }
                 Spacer()
             }
         }
         .padding(22)
-        .frame(width: 460)
+        .frame(width: 480)
         .onAppear {
             startQRFlow()
         }
+        .onChange(of: source115) { _, _ in
+            if is115 { startQRFlow() }
+        }
         .onDisappear {
             qr.stop()
+            qr115.stop()
         }
     }
 
     private func startQRFlow() {
         errMsg = nil
-        qr.start { capturedCookie, _ in
-            busy = true
-            defer { busy = false }
-            do {
-                try await store.updateQuarkCookie(storage, newCookie: capturedCookie)
-                dismiss()
-            } catch {
-                errMsg = error.localizedDescription
+        if is115 {
+            let chosenSource = source115
+            qr115.start(source: chosenSource) { capturedCookie, _ in
+                busy = true
+                defer { busy = false }
+                do {
+                    try await store.update115Cookie(storage, newCookie: capturedCookie, source: chosenSource.rawValue)
+                    dismiss()
+                } catch {
+                    errMsg = error.localizedDescription
+                }
+            }
+        } else {
+            qr.start { capturedCookie, _ in
+                busy = true
+                defer { busy = false }
+                do {
+                    try await store.updateQuarkCookie(storage, newCookie: capturedCookie)
+                    dismiss()
+                } catch {
+                    errMsg = error.localizedDescription
+                }
             }
         }
     }

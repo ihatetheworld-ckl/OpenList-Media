@@ -488,13 +488,14 @@ final class MPVMetalViewController: UIViewController {
             }
             return
         }
+        let is115 = OpenListClient.is115Playback(path: targetItem.videoPath, rawURL: targetItem.videoURL)
         let proxy = LocalPlaybackProxy(
             upstreamURL: targetItem.videoURL,
             fileSize: targetItem.fileSize,
             fileName: targetItem.title,
             chunkSize: 4 * 1024 * 1024,
             maxChunks: 8,
-            prefetchAhead: 4
+            prefetchAhead: is115 ? 2 : 4
         )
         self.localProxy = proxy
         Task.detached(priority: .userInitiated) { [weak self] in

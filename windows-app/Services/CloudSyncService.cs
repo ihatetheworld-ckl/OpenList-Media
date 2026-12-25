@@ -103,6 +103,7 @@ public sealed class CloudSyncService
     private Dictionary<string, JsonObject> _metaCache = new(StringComparer.Ordinal);
 
     public bool IsSyncing { get; private set; }
+    public int StorageSyncRevision { get; private set; }
     public string StatusMessage { get; private set; } = "未登录云同步";
 
     public bool IsSignedIn => _session != null && !string.IsNullOrEmpty(_session.Token) && !string.IsNullOrEmpty(_session.EncKeyBase64);
@@ -131,6 +132,7 @@ public sealed class CloudSyncService
                 email = Email,
                 serverURL = ServerUrl,
                 lastRevision = _state.LastRevision,
+                storageSyncRevision = StorageSyncRevision,
                 lastSyncTime = _state.LastSyncTime,
                 isSyncing = IsSyncing,
                 statusMessage = StatusMessage,
@@ -314,7 +316,7 @@ public sealed class CloudSyncService
                 var localSignAll = await FetchLocalSignAllAsync();
                 var merged = MergePayload(localStorages, localSignAll, remotePayload);
 
-                await ApplyMergedToLocalAsync(merged, localStorages);
+                var didMutate = await ApplyMergedToLocalAsync(merged, localStorages);
 
                 bool needPush = remotePayload == null || !PayloadsEquivalent(remotePayload, merged);
                 int finalRev = remoteRev;
@@ -335,11 +337,23 @@ public sealed class CloudSyncService
                     finalRev = JsonNode.Parse(putBody)?["revision"]?.GetValue<int>() ?? (remoteRev + 1);
                 }
 
+                List<string> verifiedMounts = merged.Storages.Select(s => s.MountPath).ToList();
+                if (didMutate)
+                {
+                    try
+                    {
+                        var afterLocal = await FetchLocalStoragesAsync();
+                        verifiedMounts = afterLocal.Select(x => x.rec.MountPath).ToList();
+                    }
+                    catch { }
+                    StorageSyncRevision++;
+                }
+
                 lock (_stateLock)
                 {
                     _state.LastRevision = finalRev;
                     _state.LastSyncTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    _state.KnownMounts = merged.Storages.Select(s => s.MountPath).ToList();
+                    _state.KnownMounts = verifiedMounts;
                     _state.DeletedMounts = merged.DeletedMounts;
                     _state.PlaybackProgress = merged.PlaybackProgress;
                     ApplyMergedSettingsToStateUnlocked(merged.Settings);
@@ -699,16 +713,22 @@ public sealed class CloudSyncService
         };
     }
 
-    private async Task ApplyMergedToLocalAsync(SyncPayload merged, List<(int id, SyncStorageRecord rec)> localItems)
+    private async Task<bool> ApplyMergedToLocalAsync(SyncPayload merged, List<(int id, SyncStorageRecord rec)> localItems)
     {
         var localByPath = localItems.ToDictionary(x => x.rec.MountPath, x => x);
         var mergedPaths = merged.Storages.Select(s => s.MountPath).ToHashSet();
+        bool mutated = false;
 
         foreach (var item in localItems)
         {
             if (!mergedPaths.Contains(item.rec.MountPath))
             {
-                try { await _backend.ApiPostAsync($"admin/storage/delete?id={item.id}", new { }); } catch { }
+                try
+                {
+                    await _backend.ApiPostAsync($"admin/storage/delete?id={item.id}", new { });
+                    mutated = true;
+                }
+                catch { }
             }
         }
 
@@ -718,14 +738,25 @@ public sealed class CloudSyncService
             {
                 if (existing.rec.ContentSignature() != target.ContentSignature())
                 {
-                    try { await _backend.ApiPostAsync("admin/storage/update", BuildStorageApiBody(target, existing.id)); } catch { }
+                    try
+                    {
+                        await _backend.ApiPostAsync("admin/storage/update", BuildStorageApiBody(target, existing.id));
+                        mutated = true;
+                    }
+                    catch { }
                 }
             }
             else
             {
-                try { await _backend.ApiPostAsync("admin/storage/create", BuildStorageApiBody(target, null)); } catch { }
+                try
+                {
+                    await _backend.ApiPostAsync("admin/storage/create", BuildStorageApiBody(target, null));
+                    mutated = true;
+                }
+                catch { }
             }
         }
+        return mutated;
     }
 
     private static Dictionary<string, object?> BuildStorageApiBody(SyncStorageRecord r, int? id)

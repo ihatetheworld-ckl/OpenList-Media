@@ -42,7 +42,7 @@ private struct APIResponse<Value: Decodable>: Decodable {
 
 private struct Auth: Decodable { let token: String }
 
-private struct Entry: Decodable {
+struct Entry: Decodable {
     let name: String
     let size: Int64
     let isDir: Bool
@@ -52,7 +52,7 @@ private struct Entry: Decodable {
     }
 }
 
-private struct FileDetails: Decodable {
+struct FileDetails: Decodable {
     let name: String
     let size: Int64
     let sign: String?
@@ -69,7 +69,7 @@ private struct DirectoryPage: Decodable {
     let total: Int
 }
 
-private struct OpenListClient {
+struct OpenListClient {
     let session: URLSession
     let token: String
 
@@ -104,14 +104,27 @@ private struct OpenListClient {
         try await Self.post(session, "fs/get", body: ["path": path], token: token)
     }
 
+    static func is115Playback(path: String, rawURL: URL?) -> Bool {
+        let lowerPath = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerPath.hasPrefix("/115") || lowerPath.contains("/115-") {
+            return true
+        }
+        if let rawStr = rawURL?.absoluteString.lowercased(),
+           rawStr.contains("115cdn.net") || rawStr.contains("115.com") {
+            return true
+        }
+        return false
+    }
+
     func originalURL(for path: String, details: FileDetails) -> URL {
+        let is115 = Self.is115Playback(path: path, rawURL: details.rawURL)
         if let rawURL = details.rawURL,
            rawURL.scheme == "http", rawURL.host == origin.host, rawURL.port == origin.port,
-           rawURL.path.hasPrefix("/p/") || rawURL.path.hasPrefix("/d/") {
+           rawURL.path.hasPrefix("/p/") || (!is115 && rawURL.path.hasPrefix("/d/")) {
             return rawURL
         }
         var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
-        components.path = "/d" + path
+        components.path = (is115 ? "/p" : "/d") + path
         if let sign = details.sign, !sign.isEmpty {
             components.queryItems = [URLQueryItem(name: "sign", value: sign)]
         }
@@ -418,12 +431,14 @@ final class MacBackendController: ObservableObject {
         let video = try await client.file(at: path)
         let subtitles = (try? await client.allSubtitles(for: video, at: path)) ?? []
         let original = client.originalURL(for: path, details: video)
+        let is115 = OpenListClient.is115Playback(path: path, rawURL: video.rawURL)
         var playbackURL = original
         if video.size > 0 {
             if let proxied = try? await MacLocalPlaybackProxy.shared.start(
                 upstreamURL: original,
                 fileSize: video.size,
-                fileName: video.name
+                fileName: video.name,
+                prefetchAheadCount: is115 ? 2 : 4
             ) {
                 playbackURL = proxied
             }
@@ -538,6 +553,7 @@ final class MacAppLifecycleDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MacDesktopBridgeServer.shared.stop()
         MacLocalPlaybackProxy.shared.stop()
         Task { @MainActor in
             MacBackendController.shared.terminateBackend()
@@ -562,9 +578,9 @@ struct OpenListMacApp: App {
 
     var body: some Scene {
         WindowGroup("OpenList") {
-            MacMainMediaRootView(backend: backend, store: store, sync: sync)
-                .frame(minWidth: 820, minHeight: 540)
+            MacObsidianRootView()
+                .frame(minWidth: 960, minHeight: 620)
         }
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)
     }
 }

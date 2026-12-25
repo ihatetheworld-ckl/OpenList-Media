@@ -164,7 +164,7 @@ final class MediaLibraryStore: ObservableObject {
                     if Task.isCancelled { return }
                     let norm = CloudSyncManager.normalizeLibraryPath(folderPath)
                     let title = (norm as NSString).lastPathComponent
-                    let folderTitle = title.isEmpty ? norm : title
+                    let folderTitle = customFolders.count > 1 ? norm : (title.isEmpty ? norm : title)
                     do {
                         let entries = try await listDirectory(path: norm, forceRefresh: forceRefresh)
                         if Task.isCancelled { return }
@@ -206,7 +206,7 @@ final class MediaLibraryStore: ObservableObject {
             if Task.isCancelled { return }
             var chosen = "/"
 
-            if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir }) {
+            if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir && $0.name == "115-Cloud" }) ?? rootEntries.first(where: { $0.isDir }) {
                 chosen = quark.path
                 let sub = (try? await listDirectory(path: quark.path, forceRefresh: forceRefresh)) ?? []
                 if Task.isCancelled { return }
@@ -239,6 +239,11 @@ final class MediaLibraryStore: ObservableObject {
                 libraryError = error.localizedDescription
             }
         }
+    }
+
+    func invalidateCachesForSync() {
+        directoryCache.removeAll()
+        didWarmSearchIndex = false
     }
 
     func listDirectory(path: String, forceRefresh: Bool = false) async throws -> [MediaItem] {
@@ -769,6 +774,80 @@ final class MediaLibraryStore: ObservableObject {
                 alertMessage = "读取云盘片源失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    func add115Storage(mountPath: String, cookie: String, source: String = "tv") async throws {
+        let rawMount = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMount = rawMount.isEmpty ? "/115-Cloud" : (rawMount.hasPrefix("/") ? rawMount : "/\(rawMount)")
+        let cleanSource = source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "tv" : source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let additionObj: [String: Any] = [
+            "cookie": cookie.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ";")),
+            "qrcode_token": "",
+            "qrcode_source": cleanSource,
+            "page_size": 1000,
+            "limit_rate": 2,
+            "root_folder_id": "0",
+        ]
+        let additionData = try JSONSerialization.data(withJSONObject: additionObj)
+        let additionStr = String(data: additionData, encoding: .utf8) ?? "{}"
+        let body: [String: Any] = [
+            "mount_path": normalizedMount,
+            "order": storages.count,
+            "driver": "115 Cloud",
+            "cache_expiration": 30,
+            "addition": additionStr,
+            "web_proxy": true,
+            "webdav_policy": "native_proxy",
+            "disabled": false,
+        ]
+        try await withLocalRecovery { token in
+            try await postVoid("admin/storage/create", body: body, token: token)
+        }
+        directoryCache.removeAll()
+        await loadStorages()
+        await discoverLibraryRoot(forceRefresh: true)
+        await CloudSyncManager.shared.syncIfSignedIn()
+    }
+
+    func update115Cookie(_ storage: ManagedStorage, newCookie: String, source: String? = nil) async throws {
+        var additionDict: [String: Any] = [:]
+        if let raw = storage.addition.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+            additionDict = parsed
+        }
+        additionDict["cookie"] = newCookie.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ";"))
+        additionDict["qrcode_token"] = ""
+        if let source, !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            additionDict["qrcode_source"] = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if additionDict["qrcode_source"] == nil {
+            additionDict["qrcode_source"] = "tv"
+        }
+        if additionDict["page_size"] == nil { additionDict["page_size"] = 1000 }
+        if additionDict["limit_rate"] == nil { additionDict["limit_rate"] = 2 }
+        if additionDict["root_folder_id"] == nil { additionDict["root_folder_id"] = "0" }
+        let additionStr = String(data: try JSONSerialization.data(withJSONObject: additionDict), encoding: .utf8) ?? storage.addition
+        let body: [String: Any] = [
+            "id": storage.id,
+            "mount_path": storage.mountPath,
+            "order": storage.order,
+            "driver": storage.driver,
+            "cache_expiration": 30,
+            "addition": additionStr,
+            "remark": storage.remark,
+            "disabled": false,
+            "web_proxy": true,
+            "webdav_policy": "native_proxy",
+        ]
+        try await withLocalRecovery { token in
+            try await postVoid("admin/storage/update", body: body, token: token)
+            if storage.disabled {
+                try? await postVoid("admin/storage/enable?id=\(storage.id)", body: [:], token: token)
+            }
+        }
+        directoryCache.removeAll()
+        await loadStorages()
+        await discoverLibraryRoot(forceRefresh: true)
+        await CloudSyncManager.shared.syncIfSignedIn()
     }
 
     func addQuarkStorage(mountPath: String, cookie: String) async throws {

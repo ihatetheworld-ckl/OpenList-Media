@@ -139,10 +139,21 @@ struct AppBootstrapRootView: View {
             if phase == .active && server.isReady {
                 Task {
                     try? await server.ensureRunning()
-                    async let syncTask: Void = sync.syncIfSignedIn()
-                    async let storageTask: Void = store.loadStorages(silentIfCached: true)
-                    _ = await (syncTask, storageTask)
+                    let beforeRev = sync.storageSyncRevision
+                    await sync.syncIfSignedIn()
+                    if sync.storageSyncRevision != beforeRev {
+                        store.invalidateCachesForSync()
+                    }
+                    await store.loadStorages(silentIfCached: true)
                 }
+            }
+        }
+        .onChange(of: sync.storageSyncRevision) { _ in
+            store.invalidateCachesForSync()
+            Task {
+                await store.loadStorages(silentIfCached: true)
+                await store.discoverLibraryRoot(forceRefresh: true)
+                store.warmSearchIndexIfNeeded()
             }
         }
         .fullScreenCover(item: $store.activePlayback) { item in
@@ -158,6 +169,7 @@ struct AppBootstrapRootView: View {
         do {
             try await server.ensureRunning()
             let initialFolders = sync.libraryFolders
+            let initialStorageRev = sync.storageSyncRevision
             async let libTask: Void = store.discoverLibraryRoot()
             async let storageTask: Void = store.loadStorages(silentIfCached: true)
             let syncHandle = Task {
@@ -166,8 +178,10 @@ struct AppBootstrapRootView: View {
             _ = await (libTask, storageTask)
             store.warmSearchIndexIfNeeded()
             await syncHandle.value
-            if sync.libraryFolders != initialFolders {
-                await store.discoverLibraryRoot()
+            if sync.storageSyncRevision != initialStorageRev || sync.libraryFolders != initialFolders {
+                store.invalidateCachesForSync()
+                await store.loadStorages(silentIfCached: true)
+                await store.discoverLibraryRoot(forceRefresh: true)
                 store.warmSearchIndexIfNeeded()
             }
         } catch {}

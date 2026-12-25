@@ -87,6 +87,7 @@ private struct LocalSyncState: Codable {
     var knownMounts: [String] = []
     var deletedMounts: [String: Int] = [:]
     var playbackProgress: [String: PlaybackProgressEntry] = [:]
+    var deletedPlaybackProgress: [String: Int] = [:]
     var lastSyncTime: Int?
     var libraryFolders: [String] = []
     var libraryFoldersUpdatedAt: Int = 0
@@ -101,6 +102,7 @@ private struct LocalSyncState: Codable {
         knownMounts = try c.decodeIfPresent([String].self, forKey: .knownMounts) ?? []
         deletedMounts = try c.decodeIfPresent([String: Int].self, forKey: .deletedMounts) ?? [:]
         playbackProgress = try c.decodeIfPresent([String: PlaybackProgressEntry].self, forKey: .playbackProgress) ?? [:]
+        deletedPlaybackProgress = try c.decodeIfPresent([String: Int].self, forKey: .deletedPlaybackProgress) ?? [:]
         lastSyncTime = try c.decodeIfPresent(Int.self, forKey: .lastSyncTime)
         libraryFolders = try c.decodeIfPresent([String].self, forKey: .libraryFolders) ?? []
         libraryFoldersUpdatedAt = try c.decodeIfPresent(Int.self, forKey: .libraryFoldersUpdatedAt) ?? 0
@@ -118,6 +120,7 @@ final class MacCloudSyncManager: ObservableObject {
     @Published private(set) var email = ""
     @Published var serverURL = defaultServerURL
     @Published private(set) var lastRevision = 0
+    @Published private(set) var storageSyncRevision = 0
     @Published private(set) var lastSyncDate: Date?
     @Published private(set) var isSyncing = false
     @Published private(set) var statusMessage = "未登录云同步"
@@ -279,6 +282,7 @@ final class MacCloudSyncManager: ObservableObject {
         guard !path.isEmpty, duration > 30, position >= 0 else { return }
         let now = Int(Date().timeIntervalSince1970)
         let storedPos = (duration - position < 30) ? 0 : position
+        localState.deletedPlaybackProgress.removeValue(forKey: path)
         localState.playbackProgress[path] = PlaybackProgressEntry(
             position: storedPos,
             duration: duration,
@@ -295,6 +299,98 @@ final class MacCloudSyncManager: ObservableObject {
                 try? await self?.syncNow(mode: .merge)
             }
         }
+    }
+
+    func removePlaybackProgress(path: String) {
+        guard !path.isEmpty else { return }
+        let now = Int(Date().timeIntervalSince1970)
+        localState.playbackProgress.removeValue(forKey: path)
+        localState.deletedPlaybackProgress[path] = now
+        playbackProgress = localState.playbackProgress
+        progressRevision += 1
+        savePersistedState()
+        onStateChanged?()
+        if isSignedIn {
+            progressSyncTask?.cancel()
+            progressSyncTask = Task { [weak self] in
+                try? await self?.syncNow(mode: .merge)
+            }
+        }
+    }
+
+    func clearAllPlaybackProgress() {
+        let now = Int(Date().timeIntervalSince1970)
+        for key in localState.playbackProgress.keys {
+            localState.deletedPlaybackProgress[key] = now
+        }
+        localState.playbackProgress.removeAll()
+        playbackProgress = [:]
+        progressRevision += 1
+        savePersistedState()
+        onStateChanged?()
+        if isSignedIn {
+            progressSyncTask?.cancel()
+            progressSyncTask = Task { [weak self] in
+                try? await self?.syncNow(mode: .merge)
+            }
+        }
+    }
+
+    func setLibraryFolders(_ folders: [String]) {
+        var seen: Set<String> = []
+        var clean: [String] = []
+        for f in folders {
+            let norm = Self.normalizeLibraryPath(f)
+            if norm != "/", !seen.contains(norm) {
+                seen.insert(norm)
+                clean.append(norm)
+            }
+        }
+        localState.libraryFolders = clean
+        localState.libraryFoldersUpdatedAt = Int(Date().timeIntervalSince1970)
+        libraryFolders = clean
+        savePersistedState()
+        onStateChanged?()
+        if isSignedIn {
+            Task { [weak self] in await self?.syncIfSignedIn() }
+        }
+    }
+
+    func localStateSnapshotForBridge() -> [String: Any] {
+        var progDict: [String: Any] = [:]
+        for (k, v) in playbackProgress {
+            progDict[k] = [
+                "position": v.position,
+                "duration": v.duration,
+                "updated_at": v.updated_at,
+                "device": v.device,
+            ]
+        }
+        var ovDict: [String: Any] = [:]
+        for (k, v) in mediaOverrides {
+            ovDict[k] = [
+                "media_type": v.media_type,
+                "tmdb_id": v.tmdb_id,
+            ]
+        }
+        var snap: [String: Any] = [
+            "isSignedIn": isSignedIn,
+            "email": email,
+            "serverURL": serverURL,
+            "lastRevision": lastRevision,
+            "storageSyncRevision": storageSyncRevision,
+            "isSyncing": isSyncing,
+            "statusMessage": statusMessage,
+            "libraryFolders": libraryFolders,
+            "playbackProgress": progDict,
+            "mediaOverrides": ovDict,
+        ]
+        if let ts = localState.lastSyncTime {
+            snap["lastSyncTime"] = ts
+        } else {
+            snap["lastSyncTime"] = NSNull()
+        }
+        return snap
     }
 
     // MARK: - Custom Media Library Folders
@@ -390,6 +486,13 @@ final class MacCloudSyncManager: ObservableObject {
             localState.mediaOverridesUpdatedAt = max(localState.mediaOverridesUpdatedAt, ts)
             mediaOverrides = decodedOverrides
         }
+        if let rawDel = settings["deleted_playback_progress"], !rawDel.isEmpty,
+           let data = rawDel.data(using: .utf8),
+           let remoteDel = try? JSONDecoder().decode([String: Int].self, from: data) {
+            for (k, ts) in remoteDel {
+                localState.deletedPlaybackProgress[k] = max(localState.deletedPlaybackProgress[k] ?? 0, ts)
+            }
+        }
     }
 
     private func injectLocalLibrarySettings(into settings: inout [String: String]) {
@@ -400,6 +503,11 @@ final class MacCloudSyncManager: ObservableObject {
         if localState.mediaOverridesUpdatedAt > 0 || !localState.mediaOverrides.isEmpty {
             settings["media_overrides"] = Self.encodeMediaOverridesJSON(localState.mediaOverrides)
             settings["media_overrides_ts"] = "\(localState.mediaOverridesUpdatedAt)"
+        }
+        if !localState.deletedPlaybackProgress.isEmpty,
+           let data = try? JSONEncoder().encode(localState.deletedPlaybackProgress),
+           let str = String(data: data, encoding: .utf8) {
+            settings["deleted_playback_progress"] = str
         }
     }
 
@@ -491,7 +599,7 @@ final class MacCloudSyncManager: ObservableObject {
                     throw NSError(domain: "OpenListSync", code: 4, userInfo: [NSLocalizedDescriptionKey: "云端暂无配置快照可拉取。"])
                 }
                 merged = remotePayload
-                try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
+                let didMutatePull = try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
                 if let signAll = merged.settings["sign_all"] {
                     try? await saveLocalSetting(key: "sign_all", value: signAll, adminToken: adminToken)
                 }
@@ -499,12 +607,16 @@ final class MacCloudSyncManager: ObservableObject {
                 localState.playbackProgress = merged.playback_progress
                 playbackProgress = merged.playback_progress
                 progressRevision += 1
-                localState.knownMounts = merged.storages.map(\.mount_path)
+                let verifiedPull = (try? await fetchLocalStorages(adminToken: adminToken))?.map(\.record.mount_path)
+                localState.knownMounts = verifiedPull ?? merged.storages.map(\.mount_path)
                 localState.deletedMounts = merged.deleted_mounts
                 localState.lastRevision = remote.revision
                 localState.lastSyncTime = now
                 savePersistedState()
                 lastRevision = remote.revision
+                if didMutatePull {
+                    storageSyncRevision += 1
+                }
                 lastSyncDate = Date(timeIntervalSince1970: TimeInterval(now))
                 statusMessage = "已拉取云端配置 (#\(remote.revision))"
                 return
@@ -547,7 +659,7 @@ final class MacCloudSyncManager: ObservableObject {
                 )
             }
 
-            try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
+            var didMutate = try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
             if let signAll = merged.settings["sign_all"], signAll != localSignAll {
                 try? await saveLocalSetting(key: "sign_all", value: signAll, adminToken: adminToken)
             }
@@ -568,19 +680,27 @@ final class MacCloudSyncManager: ObservableObject {
                 let pushed = try await pushWithRetry(baseRevision: remote.revision, payload: merged, ciphertext: cipher, localStorages: localStorages, localSignAll: localSignAll, adminToken: adminToken, mode: mode, encKey: encKey)
                 finalRevision = pushed.revision
                 finalPayload = pushed.payload
+                if pushed.didMutateLocal { didMutate = true }
             }
 
             applySyncedLibrarySettings(finalPayload.settings, fallbackTs: now)
             localState.playbackProgress = finalPayload.playback_progress
             playbackProgress = finalPayload.playback_progress
             progressRevision += 1
-            localState.knownMounts = finalPayload.storages.map(\.mount_path)
+            if didMutate, let verified = try? await fetchLocalStorages(adminToken: adminToken) {
+                localState.knownMounts = verified.map(\.record.mount_path)
+            } else {
+                localState.knownMounts = finalPayload.storages.map(\.mount_path)
+            }
             localState.deletedMounts = finalPayload.deleted_mounts
             localState.lastRevision = finalRevision
             localState.lastSyncTime = now
             savePersistedState()
 
             lastRevision = finalRevision
+            if didMutate {
+                storageSyncRevision += 1
+            }
             lastSyncDate = Date(timeIntervalSince1970: TimeInterval(now))
             statusMessage = "已同步 (#\(finalRevision))"
         } catch {
@@ -598,15 +718,16 @@ final class MacCloudSyncManager: ObservableObject {
         adminToken: String,
         mode: MacSyncMode,
         encKey: SymmetricKey
-    ) async throws -> (revision: Int, payload: SyncPayload) {
+    ) async throws -> (revision: Int, payload: SyncPayload, didMutateLocal: Bool) {
         let first = try await putRemoteSnapshot(baseRevision: baseRevision, ciphertext: ciphertext)
-        if let rev = first.newRevision { return (rev, payload) }
+        if let rev = first.newRevision { return (rev, payload, false) }
         guard let conflictRemote = first.conflictLatest else {
             throw NSError(domain: "OpenListSync", code: 409, userInfo: [NSLocalizedDescriptionKey: "云端同步版本冲突。"])
         }
         let now = Int(Date().timeIntervalSince1970)
         let latestPayload = conflictRemote.ciphertext.isEmpty ? nil : try? Self.decryptPayload(conflictRemote.ciphertext, key: encKey)
         let retriedPayload: SyncPayload
+        var mutated = false
         if mode == .pushForce || latestPayload == nil {
             var pushSettings: [String: String] = ["sign_all": localSignAll]
             injectLocalLibrarySettings(into: &pushSettings)
@@ -628,14 +749,14 @@ final class MacCloudSyncManager: ObservableObject {
                 remote: latestPayload,
                 now: now
             )
-            try await applyStoragesToLocal(desired: retriedPayload.storages, current: localStorages, adminToken: adminToken)
+            mutated = try await applyStoragesToLocal(desired: retriedPayload.storages, current: localStorages, adminToken: adminToken)
         }
         let newCipher = try Self.encryptPayload(retriedPayload, key: encKey)
         let second = try await putRemoteSnapshot(baseRevision: conflictRemote.revision, ciphertext: newCipher)
         guard let rev = second.newRevision else {
             throw NSError(domain: "OpenListSync", code: 409, userInfo: [NSLocalizedDescriptionKey: "云端并发冲突，请稍后重试。"])
         }
-        return (rev, retriedPayload)
+        return (rev, retriedPayload, mutated)
     }
 
     private func mergePayloads(
@@ -721,6 +842,14 @@ final class MacCloudSyncManager: ObservableObject {
             mergedSettings["media_overrides_ts"] = "\(localState.mediaOverridesUpdatedAt)"
         }
 
+        var mergedDeletedProgress = localState.deletedPlaybackProgress
+        if let rawDel = remote.settings["deleted_playback_progress"], !rawDel.isEmpty,
+           let data = rawDel.data(using: .utf8),
+           let remoteDel = try? JSONDecoder().decode([String: Int].self, from: data) {
+            for (k, ts) in remoteDel {
+                mergedDeletedProgress[k] = max(mergedDeletedProgress[k] ?? 0, ts)
+            }
+        }
         var mergedProgress = localProgress
         for (path, entry) in remote.playback_progress where entry.duration > 0 {
             if let existing = mergedProgress[path] {
@@ -730,6 +859,23 @@ final class MacCloudSyncManager: ObservableObject {
             } else {
                 mergedProgress[path] = entry
             }
+        }
+        for (path, delTs) in Array(mergedDeletedProgress) {
+            if let entry = mergedProgress[path] {
+                if entry.updated_at <= delTs {
+                    mergedProgress.removeValue(forKey: path)
+                } else {
+                    mergedDeletedProgress.removeValue(forKey: path)
+                }
+            }
+        }
+        localState.deletedPlaybackProgress = mergedDeletedProgress
+        if !mergedDeletedProgress.isEmpty,
+           let data = try? JSONEncoder().encode(mergedDeletedProgress),
+           let str = String(data: data, encoding: .utf8) {
+            mergedSettings["deleted_playback_progress"] = str
+        } else {
+            mergedSettings.removeValue(forKey: "deleted_playback_progress")
         }
 
         return SyncPayload(
@@ -863,10 +1009,11 @@ final class MacCloudSyncManager: ObservableObject {
         }
     }
 
-    private func applyStoragesToLocal(desired: [SyncStorageRecord], current: [LocalStorageItem], adminToken: String) async throws {
+    private func applyStoragesToLocal(desired: [SyncStorageRecord], current: [LocalStorageItem], adminToken: String) async throws -> Bool {
         var currentByPath: [String: LocalStorageItem] = [:]
         for item in current { currentByPath[item.record.mount_path] = item }
         let desiredPaths = Set(desired.map(\.mount_path))
+        var mutated = false
 
         for item in current where !desiredPaths.contains(item.record.mount_path) {
             var comps = URLComponents(url: openListOrigin.appendingPathComponent("api/admin/storage/delete"), resolvingAgainstBaseURL: false)!
@@ -874,14 +1021,19 @@ final class MacCloudSyncManager: ObservableObject {
             var req = URLRequest(url: comps.url!, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-            _ = try await session.data(for: req)
+            if let (data, resp) = try? await session.data(for: req),
+               Self.isOpenListSuccess(data: data, response: resp) {
+                mutated = true
+            }
         }
 
         for target in desired {
             if let existing = currentByPath[target.mount_path] {
                 if existing.record.contentSignature != target.contentSignature {
                     let payload = Self.storageBody(target, id: existing.id)
-                    _ = try? await localAdminPost("admin/storage/update", body: payload, adminToken: adminToken)
+                    if let ok = try? await localAdminPostChecked("admin/storage/update", body: payload, adminToken: adminToken), ok {
+                        mutated = true
+                    }
                     if existing.record.disabled != target.disabled {
                         let action = target.disabled ? "disable" : "enable"
                         var comps = URLComponents(url: openListOrigin.appendingPathComponent("api/admin/storage/\(action)"), resolvingAgainstBaseURL: false)!
@@ -889,14 +1041,39 @@ final class MacCloudSyncManager: ObservableObject {
                         var req = URLRequest(url: comps.url!, timeoutInterval: 15)
                         req.httpMethod = "POST"
                         req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-                        _ = try? await session.data(for: req)
+                        if let (data, resp) = try? await session.data(for: req),
+                           Self.isOpenListSuccess(data: data, response: resp) {
+                            mutated = true
+                        }
                     }
                 }
             } else {
                 let payload = Self.storageBody(target, id: 0)
-                _ = try? await localAdminPost("admin/storage/create", body: payload, adminToken: adminToken)
+                if let ok = try? await localAdminPostChecked("admin/storage/create", body: payload, adminToken: adminToken), ok {
+                    mutated = true
+                }
             }
         }
+        return mutated
+    }
+
+    private static func isOpenListSuccess(data: Data, response: URLResponse) -> Bool {
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = obj["code"] as? Int else {
+            return false
+        }
+        return code == 200
+    }
+
+    private func localAdminPostChecked(_ route: String, body: Any, adminToken: String) async throws -> Bool {
+        var req = URLRequest(url: openListOrigin.appendingPathComponent("api/\(route)"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(adminToken, forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await session.data(for: req)
+        return Self.isOpenListSuccess(data: data, response: resp)
     }
 
     private static func storageBody(_ s: SyncStorageRecord, id: Int) -> [String: Any] {

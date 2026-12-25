@@ -118,6 +118,7 @@ final class CloudSyncManager: ObservableObject {
     @Published private(set) var email = ""
     @Published var serverURL = defaultServerURL
     @Published private(set) var lastRevision = 0
+    @Published private(set) var storageSyncRevision = 0
     @Published private(set) var lastSyncDate: Date?
     @Published private(set) var isSyncing = false
     @Published private(set) var statusMessage = "未登录云同步"
@@ -563,19 +564,23 @@ final class CloudSyncManager: ObservableObject {
                     throw OpenListError("云端暂无配置快照可拉取。")
                 }
                 merged = remotePayload
-                try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
+                let didMutatePull = try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
                 if let signAll = merged.settings["sign_all"] {
                     try? await saveLocalSetting(key: "sign_all", value: signAll, adminToken: adminToken)
                 }
                 applySyncedLibrarySettings(merged.settings, fallbackTs: remote.updated_at)
                 localState.playbackProgress = merged.playback_progress
                 playbackProgress = merged.playback_progress
-                localState.knownMounts = merged.storages.map(\.mount_path)
+                let verifiedPull = (try? await fetchLocalStorages(adminToken: adminToken))?.map(\.record.mount_path)
+                localState.knownMounts = verifiedPull ?? merged.storages.map(\.mount_path)
                 localState.deletedMounts = merged.deleted_mounts
                 localState.lastRevision = remote.revision
                 localState.lastSyncTime = now
                 savePersistedState()
                 lastRevision = remote.revision
+                if didMutatePull {
+                    storageSyncRevision += 1
+                }
                 lastSyncDate = Date(timeIntervalSince1970: TimeInterval(now))
                 statusMessage = "已拉取云端配置 (#\(remote.revision))"
                 return
@@ -621,7 +626,7 @@ final class CloudSyncManager: ObservableObject {
             }
 
             // Apply merged storages and settings locally if different
-            try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
+            var didMutate = try await applyStoragesToLocal(desired: merged.storages, current: localStorages, adminToken: adminToken)
             if let signAll = merged.settings["sign_all"], signAll != localSignAll {
                 try? await saveLocalSetting(key: "sign_all", value: signAll, adminToken: adminToken)
             }
@@ -643,18 +648,28 @@ final class CloudSyncManager: ObservableObject {
                 let pushed = try await pushWithRetry(baseRevision: remote.revision, payload: merged, ciphertext: cipher, localStorages: localStorages, localSignAll: localSignAll, adminToken: adminToken, mode: mode, encKey: encKey)
                 finalRevision = pushed.revision
                 finalPayload = pushed.payload
+                if pushed.didMutateLocal {
+                    didMutate = true
+                }
             }
 
             applySyncedLibrarySettings(finalPayload.settings, fallbackTs: now)
             localState.playbackProgress = finalPayload.playback_progress
             playbackProgress = finalPayload.playback_progress
-            localState.knownMounts = finalPayload.storages.map(\.mount_path)
+            if didMutate, let verified = try? await fetchLocalStorages(adminToken: adminToken) {
+                localState.knownMounts = verified.map(\.record.mount_path)
+            } else {
+                localState.knownMounts = finalPayload.storages.map(\.mount_path)
+            }
             localState.deletedMounts = finalPayload.deleted_mounts
             localState.lastRevision = finalRevision
             localState.lastSyncTime = now
             savePersistedState()
 
             lastRevision = finalRevision
+            if didMutate {
+                storageSyncRevision += 1
+            }
             lastSyncDate = Date(timeIntervalSince1970: TimeInterval(now))
             statusMessage = "已同步 (#\(finalRevision))"
         } catch {
@@ -673,10 +688,10 @@ final class CloudSyncManager: ObservableObject {
         adminToken: String,
         mode: SyncMode,
         encKey: SymmetricKey
-    ) async throws -> (revision: Int, payload: SyncPayload) {
+    ) async throws -> (revision: Int, payload: SyncPayload, didMutateLocal: Bool) {
         let first = try await putRemoteSnapshot(baseRevision: baseRevision, ciphertext: ciphertext)
         if let rev = first.newRevision {
-            return (rev, payload)
+            return (rev, payload, false)
         }
         guard let conflictRemote = first.conflictLatest else {
             throw OpenListError("云端同步版本冲突。")
@@ -684,6 +699,7 @@ final class CloudSyncManager: ObservableObject {
         let now = Int(Date().timeIntervalSince1970)
         let latestPayload = conflictRemote.ciphertext.isEmpty ? nil : try? Self.decryptPayload(conflictRemote.ciphertext, key: encKey)
         let retriedPayload: SyncPayload
+        var mutated = false
         if mode == .pushForce || latestPayload == nil {
             var pushSettings: [String: String] = ["sign_all": localSignAll]
             injectLocalLibrarySettings(into: &pushSettings)
@@ -705,14 +721,14 @@ final class CloudSyncManager: ObservableObject {
                 remote: latestPayload,
                 now: now
             )
-            try await applyStoragesToLocal(desired: retriedPayload.storages, current: localStorages, adminToken: adminToken)
+            mutated = try await applyStoragesToLocal(desired: retriedPayload.storages, current: localStorages, adminToken: adminToken)
         }
         let newCipher = try Self.encryptPayload(retriedPayload, key: encKey)
         let second = try await putRemoteSnapshot(baseRevision: conflictRemote.revision, ciphertext: newCipher)
         guard let rev = second.newRevision else {
             throw OpenListError("云端并发冲突，请稍后重试。")
         }
-        return (rev, retriedPayload)
+        return (rev, retriedPayload, mutated)
     }
 
     private func mergePayloads(
@@ -962,10 +978,11 @@ final class CloudSyncManager: ObservableObject {
         }
     }
 
-    private func applyStoragesToLocal(desired: [SyncStorageRecord], current: [LocalStorageItem], adminToken: String) async throws {
+    private func applyStoragesToLocal(desired: [SyncStorageRecord], current: [LocalStorageItem], adminToken: String) async throws -> Bool {
         var currentByPath: [String: LocalStorageItem] = [:]
         for item in current { currentByPath[item.record.mount_path] = item }
         let desiredPaths = Set(desired.map(\.mount_path))
+        var mutated = false
 
         // Delete removed mounts
         for item in current where !desiredPaths.contains(item.record.mount_path) {
@@ -974,7 +991,10 @@ final class CloudSyncManager: ObservableObject {
             var req = URLRequest(url: comps.url!, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-            _ = try await localSession.data(for: req)
+            if let (data, resp) = try? await localSession.data(for: req),
+               Self.isOpenListSuccess(data: data, response: resp) {
+                mutated = true
+            }
         }
 
         // Create or update mounts
@@ -982,7 +1002,11 @@ final class CloudSyncManager: ObservableObject {
             if let existing = currentByPath[target.mount_path] {
                 if existing.record.contentSignature != target.contentSignature {
                     let payload = Self.storageBody(target, id: existing.id)
-                    _ = try? await localAdminPost("admin/storage/update", body: payload, adminToken: adminToken)
+                    if let ok = try? await localAdminPostChecked("admin/storage/update", body: payload, adminToken: adminToken), ok {
+                        mutated = true
+                    } else {
+                        print("[CloudSync] Failed to update storage \(target.mount_path)")
+                    }
                     if existing.record.disabled != target.disabled {
                         let action = target.disabled ? "disable" : "enable"
                         var comps = URLComponents(url: OpenListConstants.origin.appendingPathComponent("api/admin/storage/\(action)"), resolvingAgainstBaseURL: false)!
@@ -990,14 +1014,46 @@ final class CloudSyncManager: ObservableObject {
                         var req = URLRequest(url: comps.url!, timeoutInterval: 15)
                         req.httpMethod = "POST"
                         req.setValue(adminToken, forHTTPHeaderField: "Authorization")
-                        _ = try? await localSession.data(for: req)
+                        if let (data, resp) = try? await localSession.data(for: req),
+                           Self.isOpenListSuccess(data: data, response: resp) {
+                            mutated = true
+                        }
                     }
                 }
             } else {
                 let payload = Self.storageBody(target, id: 0)
-                _ = try? await localAdminPost("admin/storage/create", body: payload, adminToken: adminToken)
+                if let ok = try? await localAdminPostChecked("admin/storage/create", body: payload, adminToken: adminToken), ok {
+                    mutated = true
+                } else {
+                    print("[CloudSync] Failed to create storage \(target.mount_path) (\(target.driver))")
+                }
             }
         }
+        return mutated
+    }
+
+    private static func isOpenListSuccess(data: Data, response: URLResponse) -> Bool {
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = obj["code"] as? Int else {
+            return false
+        }
+        return code == 200
+    }
+
+    private func localAdminPostChecked(_ route: String, body: Any, adminToken: String) async throws -> Bool {
+        var req = URLRequest(url: OpenListConstants.origin.appendingPathComponent("api/\(route)"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(adminToken, forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await localSession.data(for: req)
+        let ok = Self.isOpenListSuccess(data: data, response: resp)
+        if !ok {
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            print("[CloudSync] OpenList POST \(route) failed: \(msg)")
+        }
+        return ok
     }
 
     private static func storageBody(_ s: SyncStorageRecord, id: Int) -> [String: Any] {

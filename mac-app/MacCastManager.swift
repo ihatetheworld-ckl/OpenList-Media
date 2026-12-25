@@ -2568,7 +2568,7 @@ final class MacLocalPlaybackProxy: @unchecked Sendable {
 
     private init() {}
 
-    func start(upstreamURL: URL, fileSize: Int64, fileName: String) async throws -> URL {
+    func start(upstreamURL: URL, fileSize: Int64, fileName: String, prefetchAheadCount: Int = 4) async throws -> URL {
         stop()
         guard fileSize > 0 else { return upstreamURL }
 
@@ -2584,7 +2584,7 @@ final class MacLocalPlaybackProxy: @unchecked Sendable {
             counters: counters,
             chunkSize: 4 * 1024 * 1024,
             maxCachedChunks: 12, // 48 MB LRU
-            prefetchAheadCount: 4
+            prefetchAheadCount: max(1, prefetchAheadCount)
         )
 
         let tcpOptions = NWProtocolTCP.Options()

@@ -163,20 +163,29 @@ class OpenListClient(private val token: String) {
         )
     }
 
+    fun is115Playback(path: String, rawUrl: String?): Boolean {
+        val p = path.trim().lowercase()
+        if (p.startsWith("/115") || p.contains("/115-")) return true
+        val u = rawUrl?.lowercase().orEmpty()
+        return u.contains("115cdn.net") || u.contains("115.com")
+    }
+
     fun originalUrl(path: String, details: OpenListFileDetails): String {
+        val is115 = is115Playback(path, details.rawUrl)
         val raw = details.rawUrl
         if (!raw.isNullOrEmpty()) {
-            if (OpenListConstants.isLocal(raw) && (raw.contains("/p/") || raw.contains("/d/"))) {
+            if (OpenListConstants.isLocal(raw) && (raw.contains("/p/") || (!is115 && raw.contains("/d/")))) {
                 return raw
             }
-            if (raw.startsWith("http://127.0.0.1")) {
+            if (raw.startsWith("http://127.0.0.1") && (raw.contains("/p/") || !is115)) {
                 return raw
             }
         }
         val encodedPath = path.split('/').joinToString("/") { seg ->
             if (seg.isEmpty()) "" else URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
         }
-        val base = "${OpenListConstants.ORIGIN}/d$encodedPath"
+        val route = if (is115) "/p" else "/d"
+        val base = "${OpenListConstants.ORIGIN}$route$encodedPath"
         return if (!details.sign.isNullOrEmpty()) "$base?sign=${URLEncoder.encode(details.sign, "UTF-8")}" else base
     }
 

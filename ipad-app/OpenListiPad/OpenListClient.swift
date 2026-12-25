@@ -172,21 +172,34 @@ struct OpenListClient {
         }
     }
 
+    static func is115Playback(path: String, rawURL: URL?) -> Bool {
+        let lowerPath = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerPath.hasPrefix("/115") || lowerPath.contains("/115-") {
+            return true
+        }
+        if let rawStr = rawURL?.absoluteString.lowercased(),
+           rawStr.contains("115cdn.net") || rawStr.contains("115.com") {
+            return true
+        }
+        return false
+    }
+
     func originalURL(for path: String, details: OpenListFileDetails) -> URL {
+        let is115 = Self.is115Playback(path: path, rawURL: details.rawURL)
         if let rawURL = details.rawURL {
             if OpenListConstants.isLocal(rawURL),
-               rawURL.path.hasPrefix("/p/") || rawURL.path.hasPrefix("/d/") {
+               rawURL.path.hasPrefix("/p/") || (!is115 && rawURL.path.hasPrefix("/d/")) {
                 return rawURL
             }
             if rawURL.scheme == "https" || rawURL.scheme == "http" {
-                // Prefer local OpenList proxy/download path when available so cookies/headers stay consistent.
-                if let host = rawURL.host, host == "127.0.0.1" {
+                if let host = rawURL.host, host == "127.0.0.1",
+                   rawURL.path.hasPrefix("/p/") || !is115 {
                     return rawURL
                 }
             }
         }
         var components = URLComponents(url: OpenListConstants.origin, resolvingAgainstBaseURL: false)!
-        components.path = "/d" + path
+        components.path = (is115 ? "/p" : "/d") + path
         if let sign = details.sign, !sign.isEmpty {
             components.queryItems = [URLQueryItem(name: "sign", value: sign)]
         }

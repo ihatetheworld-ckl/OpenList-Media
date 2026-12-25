@@ -81,10 +81,16 @@ const state = {
   castPollTimer: null,
   miniPollTimer: null,
   quarkPollTimer: null,
+  oofPollTimer: null,
   rematchPath: null,
+  lastStorageSyncRev: null,
+  lastSyncRev: null,
+  lastFocusSyncAt: 0,
   spotlightItems: [],
   spotlightIdx: 0,
   spotlightTimer: null,
+  hasActiveSpotlight: false,
+  playerName: "mpv",
   dropHits: [],
   dropSelectedIdx: 0,
   searchTimer: null,
@@ -269,7 +275,7 @@ function updateTopbarChrome() {
   const topbar = $("#topbar");
   const scroller = $("#mainContent");
   const headerCats = $("#headerCats");
-  const isBleed = state.detailStack.length > 0 || (state.tab === "library" && state.prefs.showSpotlight);
+  const isBleed = state.detailStack.length > 0 || (state.tab === "library" && state.hasActiveSpotlight);
   if (scroller) scroller.classList.toggle("bleed", isBleed);
   if (headerCats) headerCats.classList.toggle("hidden", !(state.tab === "library" && state.detailStack.length === 0));
   if (!topbar) return;
@@ -282,14 +288,20 @@ async function refreshStatus() {
     api("/api/win/status"),
     api("/api/win/meta/cache")
   ]);
+  const prevStorageRev = state.lastStorageSyncRev;
+  const prevSyncRev = state.lastSyncRev;
   state.status = st;
   state.metaCache = mc || {};
+  state.playerName = st.playerName || "mpv";
+  document.body.classList.toggle("platform-mac", st.platform === "macos");
 
+  const switchBtn = $("#btnSwitchLocal");
+  if (switchBtn) switchBtn.textContent = `切回 ${state.playerName} 播放`;
   const pill = $("#backendStatusPill");
   const txt = $("#backendStatusText");
   if (st.backendReady) {
     pill?.classList.remove("warn");
-    if (txt) txt.textContent = st.mpvReady ? "mpv · 内核已就绪" : "OpenList 内核已就绪";
+    if (txt) txt.textContent = st.mpvReady ? `${state.playerName} · 内核已就绪` : "OpenList 内核已就绪";
   } else {
     pill?.classList.add("warn");
     if (txt) txt.textContent = st.backendError || "内核启动中…";
@@ -298,6 +310,21 @@ async function refreshStatus() {
   const sync = st.sync || {};
   $("#sidebarSyncBadge").textContent = sync.isSignedIn ? `${sync.email} · v${sync.lastRevision}` : "未登录云同步";
   updateCastIndicators(st.cast);
+
+  const nextStorageRev = typeof sync.storageSyncRevision === "number" ? sync.storageSyncRevision : 0;
+  const nextSyncRev = typeof sync.lastRevision === "number" ? sync.lastRevision : 0;
+  state.lastStorageSyncRev = nextStorageRev;
+  state.lastSyncRev = nextSyncRev;
+
+  const changed = (prevStorageRev !== null && nextStorageRev !== prevStorageRev) ||
+                  (prevSyncRev !== null && nextSyncRev !== prevSyncRev);
+  if (changed) {
+    state.dirCache = {};
+    if (state.detailStack.length === 0 && ["library", "files", "storages", "history"].includes(state.tab)) {
+      render();
+    }
+  }
+  return changed;
 }
 
 function updateCastIndicators(cast) {
@@ -487,7 +514,7 @@ async function resolveDefaultFolders() {
   const saved = state.status.sync?.libraryFolders || [];
   if (saved.length > 0) return saved;
   const root = await listDirCached("/");
-  const quark = root.find((x) => x.isDir && x.name === "Quark-Web") || root.find((x) => x.isDir);
+  const quark = root.find((x) => x.isDir && x.name === "Quark-Web") || root.find((x) => x.isDir && x.name === "115-Cloud") || root.find((x) => x.isDir);
   if (!quark) return ["/"];
   const sub = await listDirCached(quark.path);
   const mediaDir = sub.find((x) => x.isDir && /电影|影视|剧|video|movie/i.test(x.name));
@@ -538,7 +565,7 @@ function buildPosterCardElement(item, meta, onRefreshLib) {
     e.preventDefault();
     const isLib = (state.status.sync?.libraryFolders || []).includes(normPath(item.path));
     const menuItems = [
-      { label: "立即播放 (mpv)", icon: ICONS.play, action: () => playPath(item.path, item.isDir) },
+      { label: `立即播放 (${state.playerName})`, icon: ICONS.play, action: () => playPath(item.path, item.isDir) },
       { label: "投屏到电视", icon: ICONS.cast, action: () => openCastModal(item.path, title, item.isDir) },
       { label: "查看详情", icon: ICONS.info, action: () => openDetail(item) },
       { sep: true },
@@ -569,8 +596,13 @@ function patchPosterCardInPlace(path, item, meta) {
 
 function renderSpotlight(container, items) {
   stopSpotlightTimer();
+  const pagePad = $("#libPagePad");
   if (!state.prefs.showSpotlight || items.length === 0) {
-    container.innerHTML = "";
+    state.hasActiveSpotlight = false;
+    state.spotlightItems = [];
+    if (container) container.innerHTML = "";
+    if (pagePad) pagePad.style.marginTop = "0px";
+    updateTopbarChrome();
     return;
   }
   const candidates = items
@@ -580,10 +612,17 @@ function renderSpotlight(container, items) {
     .slice(0, 5);
 
   if (candidates.length === 0) {
-    container.innerHTML = "";
+    state.hasActiveSpotlight = false;
+    state.spotlightItems = [];
+    if (container) container.innerHTML = "";
+    if (pagePad) pagePad.style.marginTop = "0px";
+    updateTopbarChrome();
     return;
   }
+  state.hasActiveSpotlight = true;
   state.spotlightItems = candidates;
+  if (pagePad) pagePad.style.marginTop = "6px";
+  updateTopbarChrome();
   if (state.spotlightIdx >= candidates.length) state.spotlightIdx = 0;
 
   const paint = () => {
@@ -645,6 +684,9 @@ function renderSpotlight(container, items) {
 async function renderLibrary(myToken) {
   $("#topbarTitle").textContent = "";
   const root = $("#mainContent");
+  state.hasActiveSpotlight = false;
+  state.spotlightItems = [];
+  updateTopbarChrome();
 
   // Sync top floating category tabs
   document.querySelectorAll(".cat-tab").forEach((b) => {
@@ -653,7 +695,7 @@ async function renderLibrary(myToken) {
 
   root.innerHTML = `
     <div id="spotlightHost"></div>
-    <div class="page-pad" style="${state.prefs.showSpotlight ? "margin-top: 6px;" : "margin-top: 76px;"}">
+    <div class="page-pad" id="libPagePad" style="margin-top: 0px;">
       <div class="toolbar-row">
         <div class="pill-group" id="folderPills"></div>
         <div class="toolbar-controls">
@@ -683,9 +725,11 @@ async function renderLibrary(myToken) {
   if (myToken !== state.renderToken) return;
   if (!state.activeFolder || !folders.includes(state.activeFolder)) state.activeFolder = folders[0];
 
+  const folderLabel = (f) => folders.length > 1 ? normPath(f) : (f.split("/").filter(Boolean).pop() || f);
+
   const pills = $("#folderPills");
   folders.forEach((f) => {
-    const label = f.split("/").filter(Boolean).pop() || f;
+    const label = folderLabel(f);
     const btn = document.createElement("button");
     btn.className = `pill ${f === state.activeFolder ? "active" : ""}`;
     btn.textContent = label;
@@ -722,7 +766,7 @@ async function renderLibrary(myToken) {
     const grid = $("#posterGrid");
     if (!grid) return;
     const filtered = filterAndSort();
-    $("#libSectionName").textContent = state.activeFolder.split("/").filter(Boolean).pop() || state.activeFolder;
+    $("#libSectionName").textContent = folderLabel(state.activeFolder);
     $("#libCount").textContent = `${filtered.length} 部`;
     if (filtered.length === 0) {
       grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">${ICONS.film}<h4>当前筛选下暂无影片</h4><p>可在「文件浏览」中添加更多片源目录，或切换上方分类筛选。</p></div>`;
@@ -839,7 +883,7 @@ function renderHistory() {
 
   const container = $("#historyContainer");
   if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state">${ICONS.clock}<h4>${state.historyFilter === "all" ? "暂无观看历史" : "该分类下暂无记录"}</h4><p>使用 mpv 播放或投屏后，进度会自动记录并在 Mac / iPhone / Windows / TV 间云端同步。</p></div>`;
+    container.innerHTML = `<div class="empty-state">${ICONS.clock}<h4>${state.historyFilter === "all" ? "暂无观看历史" : "该分类下暂无记录"}</h4><p>使用 ${escHtml(state.playerName)} 播放或投屏后，进度会自动记录并在 Mac / iPhone / Windows / TV 间云端同步。</p></div>`;
     return;
   }
 
@@ -1340,7 +1384,7 @@ async function renderFiles(dirPath, myToken) {
       items.push({ label: "以海报详情打开", icon: ICONS.info, action: () => openDetail(it) });
       items.push({ label: "加入/移出海报墙", icon: ICONS.bookmark, action: async () => { await toggleLibraryFolder(it.path); } });
     } else if (it.isVideo) {
-      items.push({ label: "立即播放 (mpv)", icon: ICONS.play, action: () => playPath(it.path, false) });
+      items.push({ label: `立即播放 (${state.playerName})`, icon: ICONS.play, action: () => playPath(it.path, false) });
       items.push({ label: "投屏到电视", icon: ICONS.cast, action: () => openCastModal(it.path, it.name, false) });
     }
     if (items.length) showContextMenu(e.clientX, e.clientY, items);
@@ -1364,12 +1408,14 @@ async function renderStorages(myToken) {
       <div class="section-title" style="margin:0">已挂载云盘存储</div>
       <div class="toolbar-controls">
         <button class="btn-primary" id="btnAddQuark">${ICONS.qr} <span>夸克扫码登录 / 更新 Cookie</span></button>
+        <button class="btn-secondary" id="btnAdd115">${ICONS.qr} <span>115 网盘扫码登录 / 更新</span></button>
         <button class="btn-glass" id="btnOpenAdminFromStorage">${ICONS.external} <span>OpenList 网页后台</span></button>
       </div>
     </div>
     <div class="storage-grid" id="storageGrid"><div class="skeleton" style="height:120px"></div></div>`;
 
-  $("#btnAddQuark").onclick = openQuarkModal;
+  $("#btnAddQuark").onclick = () => openQuarkModal("/Quark-Web");
+  $("#btnAdd115").onclick = () => open115Modal("/115-Cloud");
   $("#btnOpenAdminFromStorage").onclick = () => api("/api/win/open-external", { method: "POST", body: JSON.stringify({ url: "http://127.0.0.1:5244/" }) });
 
   try {
@@ -1378,7 +1424,7 @@ async function renderStorages(myToken) {
     const rows = data.content || [];
     const grid = $("#storageGrid");
     if (!rows.length) {
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1"><h4>暂无挂载存储</h4><p>点击上方「夸克扫码登录」快速接入网盘片源。</p></div>`;
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1"><h4>暂无挂载存储</h4><p>点击上方「夸克扫码登录」或「115 网盘扫码登录」快速接入网盘片源。</p></div>`;
       return;
     }
     grid.innerHTML = "";
@@ -1386,13 +1432,21 @@ async function renderStorages(myToken) {
       const card = document.createElement("div");
       card.className = "storage-card";
       const ok = !s.disabled && /work|ok/i.test(s.status || "work");
+      const canQr = s.driver === "Quark" || s.driver === "115 Cloud";
       card.innerHTML = `
         <div class="storage-head">
           <div class="storage-mount">${escHtml(s.mount_path)}</div>
           <span class="status-chip ${ok ? "" : "warn"}">${s.disabled ? "已禁用" : escHtml(s.status || "正常")}</span>
         </div>
         <div class="file-sub">驱动：${escHtml(s.driver)}</div>
-        ${s.remark ? `<div class="file-sub">${escHtml(s.remark)}</div>` : ""}`;
+        ${s.remark ? `<div class="file-sub">${escHtml(s.remark)}</div>` : ""}
+        ${canQr ? `<div class="storage-actions"><button class="btn-glass small" data-act="reauth">${ICONS.qr} <span>扫码更新</span></button></div>` : ""}`;
+      if (canQr) {
+        card.querySelector('[data-act="reauth"]').onclick = () => {
+          if (s.driver === "115 Cloud") open115Modal(s.mount_path);
+          else openQuarkModal(s.mount_path);
+        };
+      }
       grid.appendChild(card);
     });
   } catch (e) {
@@ -1475,9 +1529,9 @@ async function renderSettings(myToken) {
       <div class="setting-row">
         <div>
           <div class="setting-title">播放器引擎</div>
-          <div class="setting-sub">独立 mpv 原画窗口（支持 4K HDR / REMUX 直出与全编码外挂字幕）</div>
+          <div class="setting-sub">独立 ${escHtml(state.playerName)} 原画窗口（支持 4K HDR / REMUX 直出与全编码外挂字幕）</div>
         </div>
-        <span class="status-chip">${state.status.mpvReady ? "mpv 就绪" : "未检测到 mpv"}</span>
+        <span class="status-chip">${state.status.mpvReady ? `${escHtml(state.playerName)} 就绪` : `未检测到 ${escHtml(state.playerName)}`}</span>
       </div>
       <div class="setting-row">
         <div>
@@ -1708,9 +1762,10 @@ async function triggerQuickSync() {
   icon?.classList.add("spin");
   try {
     await api("/api/win/sync/now", { method: "POST" });
+    state.dirCache = {};
     await refreshStatus();
     toast("已与云端同步");
-    if (state.tab === "library" && state.detailStack.length === 0) render();
+    if (state.detailStack.length === 0) render();
   } catch (e) {
     toast(`同步失败：${e.message}`);
   } finally {
@@ -1722,7 +1777,7 @@ async function playPath(path, isDir) {
   toast("正在准备原画流与全编码字幕…");
   try {
     const r = await api("/api/win/play", { method: "POST", body: JSON.stringify({ path, isDir }) });
-    toast(`已启动 mpv 播放（${r.subtitleCount || 0} 条外挂字幕）`);
+    toast(`已启动 ${state.playerName} 播放（${r.subtitleCount || 0} 条外挂字幕）`);
     setTimeout(refreshStatus, 2500);
   } catch (e) {
     toast(`播放失败：${e.message}`);
@@ -1774,9 +1829,81 @@ async function searchRematch() {
   }
 }
 
-async function openQuarkModal() {
+async function openQuarkModal(mountPath) {
+  if (typeof mountPath === "string" && mountPath.trim()) {
+    $("#quarkMountInput").value = mountPath.trim();
+  }
   $("#quarkModal").classList.remove("hidden");
   await startQuarkQr();
+}
+
+async function open115Modal(mountPath) {
+  if (typeof mountPath === "string" && mountPath.trim()) {
+    $("#oofMountInput").value = mountPath.trim();
+  } else if (!$("#oofMountInput").value.trim()) {
+    $("#oofMountInput").value = "/115-Cloud";
+  }
+  $("#oofManualCookie").value = "";
+  $("#oneOneFiveModal").classList.remove("hidden");
+  await start115Qr();
+}
+
+function close115Modal() {
+  clearInterval(state.oofPollTimer);
+  state.oofPollTimer = null;
+  $("#oneOneFiveModal").classList.add("hidden");
+  api("/api/win/115/stop", { method: "POST" }).catch(() => {});
+}
+
+async function start115Qr() {
+  clearInterval(state.oofPollTimer);
+  $("#oofQrBox").textContent = "加载中…";
+  $("#oofQrStatus").textContent = "正在获取 115 二维码…";
+  const mountPath = $("#oofMountInput").value.trim() || "/115-Cloud";
+  const source = $("#oofSourceSelect").value || "tv";
+  try {
+    const r = await api("/api/win/115/start", { method: "POST", body: JSON.stringify({ mountPath, source }) });
+    if (r.qrSvg) $("#oofQrBox").innerHTML = r.qrSvg;
+    $("#oofQrStatus").textContent = r.message || "";
+    if (r.phase === "error" || r.phase === "expired") return;
+    state.oofPollTimer = setInterval(async () => {
+      try {
+        const p = await api("/api/win/115/poll");
+        if (p.qrSvg) $("#oofQrBox").innerHTML = p.qrSvg;
+        $("#oofQrStatus").textContent = p.message || "";
+        if (p.phase === "success" || p.phase === "expired" || p.phase === "error") {
+          clearInterval(state.oofPollTimer);
+          state.oofPollTimer = null;
+          if (p.phase === "success") {
+            toast("115 网盘已更新并同步！");
+            await refreshStatus();
+            if (state.tab === "storages") render();
+          }
+        }
+      } catch {}
+    }, 1500);
+  } catch (e) {
+    $("#oofQrStatus").textContent = `获取失败：${e.message}`;
+  }
+}
+
+async function save115ManualCookie() {
+  const mountPath = $("#oofMountInput").value.trim() || "/115-Cloud";
+  const source = $("#oofSourceSelect").value || "tv";
+  const cookie = $("#oofManualCookie").value.trim();
+  if (!cookie) { toast("请先粘贴 115 Cookie"); return; }
+  try {
+    clearInterval(state.oofPollTimer);
+    state.oofPollTimer = null;
+    const r = await api("/api/win/115/cookie", { method: "POST", body: JSON.stringify({ mountPath, cookie, source }) });
+    $("#oofQrStatus").textContent = r.message || "115 存储已保存！";
+    toast("115 网盘 Cookie 已保存并同步！");
+    await refreshStatus();
+    if (state.tab === "storages") render();
+    close115Modal();
+  } catch (e) {
+    toast(`保存失败：${e.message}`);
+  }
 }
 
 async function startQuarkQr() {
@@ -1986,6 +2113,10 @@ function bindEvents() {
   $("#rematchQuery").onkeydown = (e) => { if (e.key === "Enter") searchRematch(); };
   $("#closeQuarkModal").onclick = () => { clearInterval(state.quarkPollTimer); $("#quarkModal").classList.add("hidden"); };
   $("#btnQuarkRefresh").onclick = startQuarkQr;
+  $("#closeOofModal").onclick = close115Modal;
+  $("#btnOofRefresh").onclick = start115Qr;
+  $("#oofSourceSelect").onchange = start115Qr;
+  $("#btnOofSaveCookie").onclick = save115ManualCookie;
   $("#closeCastModal").onclick = closeCastModal;
   $("#btnCastScan").onclick = scanCastDevices;
   $("#btnCastManual").onclick = async () => {
@@ -2007,7 +2138,7 @@ function bindEvents() {
   $("#btnSwitchLocal").onclick = async () => {
     await sendCastCtrl({ action: "switchLocal" });
     closeCastModal();
-    toast("已切回本地 mpv 播放");
+    toast(`已切回本地 ${state.playerName} 播放`);
   };
   $("#castScrubber").onchange = (e) => sendCastCtrl({ action: "seek", seconds: Number(e.target.value) });
   $("#castVolSlider").onchange = (e) => sendCastCtrl({ action: "volume", volume: Number(e.target.value) });
@@ -2056,6 +2187,7 @@ function bindEvents() {
       if (!$("#searchDropdown").classList.contains("hidden")) { closeSearchDropdown(); $("#inlineSearchInput")?.blur(); return; }
       if (!$("#rematchModal").classList.contains("hidden")) { $("#rematchModal").classList.add("hidden"); return; }
       if (!$("#quarkModal").classList.contains("hidden")) { clearInterval(state.quarkPollTimer); $("#quarkModal").classList.add("hidden"); return; }
+      if (!$("#oneOneFiveModal").classList.contains("hidden")) { close115Modal(); return; }
       if (!$("#castModal").classList.contains("hidden")) { closeCastModal(); return; }
       if (state.detailStack.length > 0) { goBack(); return; }
     }
@@ -2079,6 +2211,41 @@ function bindEvents() {
 
 // MARK: - Boot & Background Cast Polling
 let bootTries = 0;
+let startupSyncPollTries = 0;
+let startupSyncPollTimer = null;
+
+function scheduleStartupSyncWatch() {
+  clearInterval(startupSyncPollTimer);
+  startupSyncPollTries = 0;
+  startupSyncPollTimer = setInterval(async () => {
+    startupSyncPollTries++;
+    try {
+      const changed = await refreshStatus();
+      const syncing = Boolean(state.status?.sync?.isSyncing);
+      if (changed || (!syncing && startupSyncPollTries >= 4) || startupSyncPollTries >= 12) {
+        clearInterval(startupSyncPollTimer);
+        startupSyncPollTimer = null;
+      }
+    } catch {
+      if (startupSyncPollTries >= 12) {
+        clearInterval(startupSyncPollTimer);
+        startupSyncPollTimer = null;
+      }
+    }
+  }, 800);
+}
+
+async function silentFocusSync() {
+  if (!state.status?.sync?.isSignedIn || state.status?.sync?.isSyncing) return;
+  const now = Date.now();
+  if (now - state.lastFocusSyncAt < 15000) return;
+  state.lastFocusSyncAt = now;
+  try {
+    await api("/api/win/sync/now", { method: "POST" });
+    await refreshStatus();
+  } catch {}
+}
+
 async function boot() {
   try {
     await refreshStatus();
@@ -2088,6 +2255,9 @@ async function boot() {
       setTimeout(boot, bootTries < 30 ? 150 : 400);
     } else {
       bootTries = 0;
+      if (state.status?.sync?.isSignedIn) {
+        scheduleStartupSyncWatch();
+      }
     }
   } catch {
     bootTries++;
@@ -2096,6 +2266,10 @@ async function boot() {
 }
 
 bindEvents();
+window.addEventListener("focus", silentFocusSync);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") silentFocusSync();
+});
 boot();
 state.miniPollTimer = setInterval(() => {
   if (state.status?.cast?.isCasting && $("#castModal").classList.contains("hidden")) {

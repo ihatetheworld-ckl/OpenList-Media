@@ -1712,6 +1712,9 @@ struct DirectoryBrowserView: View {
         .task(id: path) {
             await load(force: false)
         }
+        .onChange(of: sync.storageSyncRevision) { _ in
+            Task { await load(force: true) }
+        }
         .refreshable {
             await Task { @MainActor in
                 await load(force: true)
@@ -2109,6 +2112,7 @@ struct AccountAndStorageTabView: View {
                     Button {
                         Task {
                             try? await sync.syncNow(mode: .merge)
+                            store.invalidateCachesForSync()
                             await store.loadStorages()
                             await store.discoverLibraryRoot(forceRefresh: true)
                         }
@@ -2195,7 +2199,7 @@ struct AccountAndStorageTabView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                if st.driver == "Quark" {
+                                if st.driver == "Quark" || st.driver == "115 Cloud" {
                                     Button {
                                         editingStorage = st
                                     } label: {
@@ -2222,11 +2226,11 @@ struct AccountAndStorageTabView: View {
                             .tint(.orange)
                         }
                         .contextMenu {
-                            if st.driver == "Quark" {
+                            if st.driver == "Quark" || st.driver == "115 Cloud" {
                                 Button {
                                     editingStorage = st
                                 } label: {
-                                    Label("扫码更新夸克授权", systemImage: "qrcode.viewfinder")
+                                    Label(st.driver == "115 Cloud" ? "扫码更新 115 授权" : "扫码更新夸克授权", systemImage: "qrcode.viewfinder")
                                 }
                             }
                             Button(st.disabled ? "启用片源" : "停用片源") {
@@ -2287,6 +2291,8 @@ struct AccountAndStorageTabView: View {
         }
         .refreshable {
             await Task { @MainActor in
+                await sync.syncIfSignedIn()
+                store.invalidateCachesForSync()
                 await store.loadStorages()
                 await sync.refreshDevices()
             }.value
@@ -2647,17 +2653,351 @@ private struct QuarkQRCodePanel: View {
     }
 }
 
+private enum OneOneFiveLoginSource: String, CaseIterable, Identifiable {
+    case tv
+    case alipaymini
+    case wechatmini
+    case linux
+    case web
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .tv: return "电视端 (TV · 推荐)"
+        case .alipaymini: return "支付宝小程序"
+        case .wechatmini: return "微信小程序"
+        case .linux: return "Linux 端"
+        case .web: return "网页端"
+        }
+    }
+}
+
+@MainActor
+private final class OneOneFiveQRLoginController: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case loadingQR
+        case waitingScan
+        case scannedWaitingConfirm
+        case exchangingCookie
+        case succeeded(nickname: String?)
+        case expired
+        case failed(String)
+    }
+
+    @Published var phase: Phase = .idle
+    @Published var qrImage: UIImage?
+    @Published var qrText: String?
+
+    private var pollTask: Task<Void, Never>?
+    private let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    private let qrSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 40
+        cfg.timeoutIntervalForResource = 50
+        return URLSession(configuration: cfg)
+    }()
+
+    func start(source: OneOneFiveLoginSource, onCookieCaptured: @escaping @MainActor (String, String?) async -> Void) {
+        stop()
+        phase = .loadingQR
+        qrImage = nil
+        qrText = nil
+
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await self.fetchToken()
+                guard !Task.isCancelled else { return }
+                self.qrText = token.qrcode
+                self.qrImage = self.renderQRImage(token.qrcode)
+                self.phase = .waitingScan
+
+                let deadline = Date().addingTimeInterval(300)
+                while !Task.isCancelled && Date() < deadline {
+                    let poll = try await self.pollStatus(token: token)
+                    guard !Task.isCancelled else { return }
+                    switch poll {
+                    case .waiting:
+                        self.phase = .waitingScan
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                    case .scanned:
+                        self.phase = .scannedWaitingConfirm
+                        try await Task.sleep(nanoseconds: 800_000_000)
+                    case .expired:
+                        self.phase = .expired
+                        return
+                    case .confirmed:
+                        self.phase = .exchangingCookie
+                        let (cookie, nickname) = try await self.exchangeCookie(uid: token.uid, source: source)
+                        guard !Task.isCancelled else { return }
+                        self.phase = .succeeded(nickname: nickname)
+                        await onCookieCaptured(cookie, nickname)
+                        return
+                    }
+                }
+                if !Task.isCancelled {
+                    self.phase = .expired
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled {
+                    self.phase = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private struct TokenInfo {
+        let uid: String
+        let time: String
+        let sign: String
+        let qrcode: String
+    }
+
+    private enum PollOutcome {
+        case waiting
+        case scanned
+        case confirmed
+        case expired
+    }
+
+    private func isStateOK(_ obj: [String: Any]) -> Bool {
+        if let b = obj["state"] as? Bool { return b }
+        if let i = obj["state"] as? Int { return i == 1 }
+        if let n = obj["state"] as? NSNumber { return n.intValue == 1 }
+        if let s = obj["state"] as? String { return s == "1" || s.lowercased() == "true" }
+        return false
+    }
+
+    private func fetchToken() async throws -> TokenInfo {
+        let url = URL(string: "https://qrcodeapi.115.com/api/1.0/web/1.0/token")!
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await qrSession.data(for: req)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              isStateOK(json),
+              let body = json["data"] as? [String: Any],
+              let uid = body["uid"] as? String, !uid.isEmpty,
+              let sign = body["sign"] as? String, !sign.isEmpty,
+              let qrcode = body["qrcode"] as? String, !qrcode.isEmpty else {
+            throw OpenListError("获取 115 登录二维码失败，请稍后重试。")
+        }
+        let timeStr: String
+        if let t = body["time"] as? String { timeStr = t }
+        else if let n = body["time"] as? NSNumber { timeStr = n.stringValue }
+        else { throw OpenListError("115 二维码缺少时间戳。") }
+        return TokenInfo(uid: uid, time: timeStr, sign: sign, qrcode: qrcode)
+    }
+
+    private func pollStatus(token: TokenInfo) async throws -> PollOutcome {
+        var comps = URLComponents(string: "https://qrcodeapi.115.com/get/status/")!
+        comps.queryItems = [
+            URLQueryItem(name: "uid", value: token.uid),
+            URLQueryItem(name: "time", value: token.time),
+            URLQueryItem(name: "sign", value: token.sign),
+        ]
+        var req = URLRequest(url: comps.url!, timeoutInterval: 35)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://115.com/", forHTTPHeaderField: "Referer")
+
+        let data: Data
+        do {
+            (data, _) = try await qrSession.data(for: req)
+        } catch let urlErr as URLError where urlErr.code == .timedOut {
+            // Long-poll endpoint naturally times out when nobody scanned yet.
+            return .waiting
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .waiting
+        }
+        let code = (json["code"] as? NSNumber)?.intValue ?? 0
+        if !isStateOK(json) || code == 40199002 {
+            return .expired
+        }
+        guard let body = json["data"] as? [String: Any] else {
+            return .waiting
+        }
+        let status = (body["status"] as? NSNumber)?.intValue
+        guard let status else { return .waiting }
+        switch status {
+        case 0: return .waiting
+        case 1: return .scanned
+        case 2: return .confirmed
+        case -1, -2: return .expired
+        default: return .waiting
+        }
+    }
+
+    private func exchangeCookie(uid: String, source: OneOneFiveLoginSource) async throws -> (String, String?) {
+        let url = URL(string: "https://passportapi.115.com/app/1.0/\(source.rawValue)/1.0/login/qrcode")!
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://115.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://115.com/", forHTTPHeaderField: "Referer")
+        let encoded = uid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? uid
+        req.httpBody = Data("account=\(encoded)".utf8)
+
+        let (data, response) = try await qrSession.data(for: req)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              isStateOK(json) else {
+            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String
+            throw OpenListError(msg ?? "115 登录票据兑换失败。")
+        }
+        let body = json["data"] as? [String: Any]
+        let nick = (body?["user_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+        var cookieMap: [String: String] = [:]
+        if let ckDict = body?["cookie"] as? [String: Any] {
+            for (k, v) in ckDict {
+                let s = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !k.isEmpty && !s.isEmpty { cookieMap[k] = s }
+            }
+        }
+        if cookieMap.isEmpty,
+           let httpResp = response as? HTTPURLResponse,
+           let headerFields = httpResp.allHeaderFields as? [String: String],
+           let respURL = httpResp.url {
+            for c in HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL) {
+                if !c.name.isEmpty && !c.value.isEmpty { cookieMap[c.name] = c.value }
+            }
+        }
+        let upperKeys = Set(cookieMap.keys.map { $0.uppercased() })
+        guard upperKeys.contains("UID"), upperKeys.contains("CID"), upperKeys.contains("SEID") else {
+            throw OpenListError("未获取到完整的 115 Cookie（缺少 UID/CID/SEID），请刷新重试。")
+        }
+
+        let priority = ["UID", "CID", "SEID", "KID"]
+        var parts: [String] = []
+        var used: Set<String> = []
+        for pk in priority {
+            if let hit = cookieMap.first(where: { $0.key.uppercased() == pk }) {
+                parts.append("\(pk)=\(hit.value)")
+                used.insert(hit.key)
+            }
+        }
+        for (k, v) in cookieMap.sorted(by: { $0.key < $1.key }) where !used.contains(k) {
+            parts.append("\(k)=\(v)")
+        }
+        return (parts.joined(separator: "; "), nick)
+    }
+
+    private func renderQRImage(_ string: String) -> UIImage? {
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+private struct OneOneFiveQRCodePanel: View {
+    @ObservedObject var qr: OneOneFiveQRLoginController
+    @Binding var source: OneOneFiveLoginSource
+    let onRefresh: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Picker("防互踢通道", selection: $source) {
+                ForEach(OneOneFiveLoginSource.allCases) { item in
+                    Text(item.label).tag(item)
+                }
+            }
+            .pickerStyle(.menu)
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 210, height: 210)
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+
+                if let image = qr.qrImage {
+                    Image(uiImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 184, height: 184)
+                        .opacity(qr.phase == .expired ? 0.15 : 1.0)
+                } else if qr.phase == .loadingQR {
+                    ProgressView("生成二维码中…").tint(.gray)
+                } else {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 56))
+                        .foregroundStyle(.gray.opacity(0.5))
+                }
+
+                if qr.phase == .expired {
+                    Button {
+                        onRefresh()
+                    } label: {
+                        Label("点击刷新", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
+            switch qr.phase {
+            case .idle, .loadingQR:
+                Text("正在连接 115 登录服务…").font(.footnote).foregroundStyle(.secondary)
+            case .waitingScan:
+                Text("请使用 115 App 扫描上方二维码").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+            case .scannedWaitingConfirm:
+                Text("已扫码，请在 115 App 上点击确认登录").font(.footnote.weight(.semibold)).foregroundStyle(Color.accentColor)
+            case .exchangingCookie:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("已确认扫码，正在自动获取登录态并保存…").font(.footnote.weight(.medium)).foregroundStyle(Color.accentColor)
+                }
+            case .succeeded(let nick):
+                Label(nick.map { "已授权账号「\($0)」，正在同步片源…" } ?? "授权成功，正在保存并同步…", systemImage: "checkmark.circle.fill")
+                    .font(.footnote.weight(.semibold)).foregroundStyle(.green)
+            case .expired:
+                Text("二维码已过期，请点击刷新后重新扫码").font(.footnote).foregroundStyle(.orange)
+            case .failed(let msg):
+                Text(msg).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+            }
+
+            Button {
+                onRefresh()
+            } label: {
+                Label("刷新二维码", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+    }
+}
+
 private struct AddStorageSheet: View {
     enum Kind: String, CaseIterable {
         case quark = "夸克网盘"
+        case cloud115 = "115 网盘"
         case webdav = "WebDAV"
     }
 
     @ObservedObject var store: MediaLibraryStore
     @StateObject private var qr = QuarkQRLoginController()
+    @StateObject private var qr115 = OneOneFiveQRLoginController()
     @Environment(\.dismiss) private var dismiss
 
     @State private var kind: Kind = .quark
+    @State private var source115: OneOneFiveLoginSource = .tv
     @State private var mountPath = "/Quark-Web"
     @State private var showManualCookie = false
     @State private var cookie = ""
@@ -2677,7 +3017,7 @@ private struct AddStorageSheet: View {
                 }
                 .pickerStyle(.segmented)
 
-                TextField("挂载路径（例如 /Quark-Web）", text: $mountPath)
+                TextField("挂载路径（例如 /Quark-Web 或 /115-Cloud）", text: $mountPath)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
@@ -2689,7 +3029,7 @@ private struct AddStorageSheet: View {
                     } header: {
                         Text("扫码登录夸克网盘")
                     } footer: {
-                        Text("扫码确认后会自动完成鉴权、挂载到片源并加密同步至 Mac 与 Pixel，无需手动复制 Cookie。")
+                        Text("扫码确认后会自动完成鉴权、挂载到片源并加密同步至其他设备，无需手动复制 Cookie。")
                     }
 
                     DisclosureGroup("高级：手动粘贴 Cookie", isExpanded: $showManualCookie) {
@@ -2699,6 +3039,34 @@ private struct AddStorageSheet: View {
                             .autocorrectionDisabled()
                         Button {
                             saveManualQuark()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if busy { ProgressView().padding(.trailing, 6) }
+                                Text("使用 Cookie 保存并同步").fontWeight(.semibold)
+                                Spacer()
+                            }
+                        }
+                        .disabled(busy || mountPath.trimmingCharacters(in: .whitespaces).isEmpty || cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                } else if kind == .cloud115 {
+                    Section {
+                        OneOneFiveQRCodePanel(qr: qr115, source: $source115) {
+                            start115QRFlow()
+                        }
+                    } header: {
+                        Text("扫码登录 115 网盘")
+                    } footer: {
+                        Text("默认使用 TV 通道避免踢掉手机 115 App 或网页端登录；扫码后会自动开启本地代理防 403 并同步到全部设备。")
+                    }
+
+                    DisclosureGroup("高级：手动粘贴 Cookie", isExpanded: $showManualCookie) {
+                        TextField("UID=...; CID=...; SEID=...; KID=...", text: $cookie, axis: .vertical)
+                            .lineLimit(3...6)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            saveManual115()
                         } label: {
                             HStack {
                                 Spacer()
@@ -2741,6 +3109,7 @@ private struct AddStorageSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") {
                         qr.stop()
+                        qr115.stop()
                         dismiss()
                     }
                 }
@@ -2754,14 +3123,37 @@ private struct AddStorageSheet: View {
                 }
             }
             .onChange(of: kind) { newKind in
-                if newKind == .quark {
+                cookie = ""
+                errMsg = nil
+                switch newKind {
+                case .quark:
+                    qr115.stop()
+                    if mountPath.hasPrefix("/115") || mountPath == "/WebDAV" {
+                        mountPath = store.storages.contains(where: { $0.mountPath == "/Quark-Web" }) ? "/Quark-2" : "/Quark-Web"
+                    }
                     startQRFlow()
-                } else {
+                case .cloud115:
                     qr.stop()
+                    if mountPath.hasPrefix("/Quark") || mountPath == "/WebDAV" {
+                        mountPath = store.storages.contains(where: { $0.mountPath == "/115-Cloud" }) ? "/115-Cloud-2" : "/115-Cloud"
+                    }
+                    start115QRFlow()
+                case .webdav:
+                    qr.stop()
+                    qr115.stop()
+                    if mountPath.hasPrefix("/Quark") || mountPath.hasPrefix("/115") {
+                        mountPath = "/WebDAV"
+                    }
+                }
+            }
+            .onChange(of: source115) { _ in
+                if kind == .cloud115 {
+                    start115QRFlow()
                 }
             }
             .onDisappear {
                 qr.stop()
+                qr115.stop()
             }
         }
     }
@@ -2780,6 +3172,21 @@ private struct AddStorageSheet: View {
         }
     }
 
+    private func start115QRFlow() {
+        errMsg = nil
+        let chosenSource = source115
+        qr115.start(source: chosenSource) { capturedCookie, _ in
+            busy = true
+            defer { busy = false }
+            do {
+                try await store.add115Storage(mountPath: mountPath, cookie: capturedCookie, source: chosenSource.rawValue)
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
+    }
+
     private func saveManualQuark() {
         busy = true
         errMsg = nil
@@ -2788,6 +3195,22 @@ private struct AddStorageSheet: View {
             do {
                 try await store.addQuarkStorage(mountPath: mountPath, cookie: cookie)
                 qr.stop()
+                dismiss()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveManual115() {
+        busy = true
+        errMsg = nil
+        let chosenSource = source115
+        Task {
+            defer { busy = false }
+            do {
+                try await store.add115Storage(mountPath: mountPath, cookie: cookie, source: chosenSource.rawValue)
+                qr115.stop()
                 dismiss()
             } catch {
                 errMsg = error.localizedDescription
@@ -2814,26 +3237,42 @@ private struct EditQuarkCookieSheet: View {
     let storage: ManagedStorage
     @ObservedObject var store: MediaLibraryStore
     @StateObject private var qr = QuarkQRLoginController()
+    @StateObject private var qr115 = OneOneFiveQRLoginController()
     @Environment(\.dismiss) private var dismiss
 
+    @State private var source115: OneOneFiveLoginSource = .tv
     @State private var showManualCookie = false
     @State private var cookie = ""
     @State private var busy = false
     @State private var errMsg: String?
+
+    private var is115: Bool { storage.driver == "115 Cloud" }
 
     var body: some View {
         NavigationStack {
             Form {
                 LabeledContent("挂载路径", value: storage.mountPath)
 
-                Section {
-                    QuarkQRCodePanel(qr: qr) {
-                        startQRFlow()
+                if is115 {
+                    Section {
+                        OneOneFiveQRCodePanel(qr: qr115, source: $source115) {
+                            startQRFlow()
+                        }
+                    } header: {
+                        Text("扫码重新授权 115 网盘")
+                    } footer: {
+                        Text("默认使用 TV 通道防互踢；扫码后会自动更新凭证并同步到全部设备。")
                     }
-                } header: {
-                    Text("扫码重新授权夸克网盘")
-                } footer: {
-                    Text("当夸克登录过期或需要切换账号时，直接扫码即可自动替换凭证并同步到全部设备。")
+                } else {
+                    Section {
+                        QuarkQRCodePanel(qr: qr) {
+                            startQRFlow()
+                        }
+                    } header: {
+                        Text("扫码重新授权夸克网盘")
+                    } footer: {
+                        Text("当夸克登录过期或需要切换账号时，直接扫码即可自动替换凭证并同步到全部设备。")
+                    }
                 }
 
                 if let errMsg {
@@ -2841,7 +3280,7 @@ private struct EditQuarkCookieSheet: View {
                 }
 
                 DisclosureGroup("高级：手动粘贴 Cookie", isExpanded: $showManualCookie) {
-                    TextField("新的夸克 Cookie", text: $cookie, axis: .vertical)
+                    TextField(is115 ? "新的 115 Cookie" : "新的夸克 Cookie", text: $cookie, axis: .vertical)
                         .lineLimit(4...8)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -2851,8 +3290,13 @@ private struct EditQuarkCookieSheet: View {
                         Task {
                             defer { busy = false }
                             do {
-                                try await store.updateQuarkCookie(storage, newCookie: cookie)
-                                qr.stop()
+                                if is115 {
+                                    try await store.update115Cookie(storage, newCookie: cookie, source: source115.rawValue)
+                                    qr115.stop()
+                                } else {
+                                    try await store.updateQuarkCookie(storage, newCookie: cookie)
+                                    qr.stop()
+                                }
                                 dismiss()
                             } catch {
                                 errMsg = error.localizedDescription
@@ -2869,12 +3313,13 @@ private struct EditQuarkCookieSheet: View {
                     .disabled(busy || cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .navigationTitle("更新夸克授权")
+            .navigationTitle(is115 ? "更新 115 授权" : "更新夸克授权")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") {
                         qr.stop()
+                        qr115.stop()
                         dismiss()
                     }
                 }
@@ -2882,22 +3327,42 @@ private struct EditQuarkCookieSheet: View {
             .onAppear {
                 startQRFlow()
             }
+            .onChange(of: source115) { _ in
+                if is115 {
+                    startQRFlow()
+                }
+            }
             .onDisappear {
                 qr.stop()
+                qr115.stop()
             }
         }
     }
 
     private func startQRFlow() {
         errMsg = nil
-        qr.start { capturedCookie, _ in
-            busy = true
-            defer { busy = false }
-            do {
-                try await store.updateQuarkCookie(storage, newCookie: capturedCookie)
-                dismiss()
-            } catch {
-                errMsg = error.localizedDescription
+        if is115 {
+            let chosenSource = source115
+            qr115.start(source: chosenSource) { capturedCookie, _ in
+                busy = true
+                defer { busy = false }
+                do {
+                    try await store.update115Cookie(storage, newCookie: capturedCookie, source: chosenSource.rawValue)
+                    dismiss()
+                } catch {
+                    errMsg = error.localizedDescription
+                }
+            }
+        } else {
+            qr.start { capturedCookie, _ in
+                busy = true
+                defer { busy = false }
+                do {
+                    try await store.updateQuarkCookie(storage, newCookie: capturedCookie)
+                    dismiss()
+                } catch {
+                    errMsg = error.localizedDescription
+                }
             }
         }
     }

@@ -111,7 +111,7 @@ final class MediaLibraryStore: ObservableObject {
                 for folderPath in customFolders {
                     let norm = CloudSyncManager.normalizeLibraryPath(folderPath)
                     let title = (norm as NSString).lastPathComponent
-                    let folderTitle = title.isEmpty ? norm : title
+                    let folderTitle = customFolders.count > 1 ? norm : (title.isEmpty ? norm : title)
                     do {
                         let entries = try await listDirectory(path: norm, forceRefresh: forceRefresh)
                         let sorted = sortMediaItems(entries)
@@ -131,7 +131,7 @@ final class MediaLibraryStore: ObservableObject {
             let rootEntries = try await listDirectory(path: "/", forceRefresh: forceRefresh)
             var chosen = "/"
 
-            if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir }) {
+            if let quark = rootEntries.first(where: { $0.isDir && $0.name == "Quark-Web" }) ?? rootEntries.first(where: { $0.isDir && $0.name == "115-Cloud" }) ?? rootEntries.first(where: { $0.isDir }) {
                 chosen = quark.path
                 let sub = (try? await listDirectory(path: quark.path, forceRefresh: forceRefresh)) ?? []
                 if let mediaDir = sub.first(where: {
