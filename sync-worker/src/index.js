@@ -272,6 +272,23 @@ async function handleLogout(request, env) {
   return json({ ok: true });
 }
 
+async function handleSessionFork(request, env) {
+  const auth = await requireSession(request, env);
+  if (auth.error) return auth.error;
+  const parsed = await parseJson(request);
+  if (parsed.error) return parsed.error;
+  const { body } = parsed;
+  const deviceName = normalizeDeviceName(body.device_name);
+  const platform = normalizePlatform(body.platform);
+  const { token, expiresAt } = await createSession(env, auth.session.user_id, deviceName, platform);
+  return json({
+    token,
+    expires_at: expiresAt,
+    device_name: deviceName,
+    platform,
+  });
+}
+
 async function handleDevices(request, env) {
   const auth = await requireSession(request, env);
   if (auth.error) return auth.error;
@@ -339,6 +356,11 @@ async function handlePutSync(request, env) {
   }
 
   const now = nowSeconds();
+  if (body.device_name && body.platform && normalizePlatform(body.platform) === auth.session.platform) {
+    await env.DB.prepare("UPDATE sessions SET device_name = ?, last_seen_at = ? WHERE token_hash = ?")
+      .bind(deviceName, now, auth.session.token_hash)
+      .run();
+  }
   const updateResult = await env.DB.prepare(
     `UPDATE snapshots
      SET revision = revision + 1, ciphertext = ?, updated_at = ?, updated_by = ?
@@ -1518,6 +1540,9 @@ export default {
       }
       if (request.method === "POST" && path === "/v1/auth/logout") {
         return await handleLogout(request, env);
+      }
+      if (request.method === "POST" && path === "/v1/session/fork") {
+        return await handleSessionFork(request, env);
       }
       if (request.method === "GET" && path === "/v1/devices") {
         return await handleDevices(request, env);

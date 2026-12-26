@@ -138,6 +138,7 @@ final class CloudSyncManager: ObservableObject {
     private var encKey: SymmetricKey?
     private var localState = LocalSyncState()
     private var progressSyncTask: Task<Void, Never>?
+    private var didAttemptSessionFork = false
     private var pendingMergeSync = false
 
     private let session: URLSession = {
@@ -280,9 +281,46 @@ final class CloudSyncManager: ObservableObject {
         struct DevicesResponse: Decodable {
             let devices: [SyncDeviceInfo]
         }
-        if let decoded = try? JSONDecoder().decode(DevicesResponse.self, from: data) {
-            self.devices = decoded.devices
+        guard let decoded = try? JSONDecoder().decode(DevicesResponse.self, from: data) else { return }
+        self.devices = decoded.devices
+
+        if !didAttemptSessionFork,
+           let current = decoded.devices.first(where: { $0.is_current }) {
+            let isMismatch = current.platform.lowercased() != platformName.lowercased()
+                || (UIDevice.current.userInterfaceIdiom == .phone && current.device_name.lowercased().contains("ipad"))
+            if isMismatch {
+                didAttemptSessionFork = true
+                if await forkSessionForCurrentDevice() {
+                    if let (reData, reStatus) = try? await workerRequest(baseURL: serverURL, method: "GET", path: "/v1/devices", body: nil, bearer: token),
+                       reStatus == 200,
+                       let reDecoded = try? JSONDecoder().decode(DevicesResponse.self, from: reData) {
+                        self.devices = reDecoded.devices
+                    }
+                }
+            }
         }
+    }
+
+    private func forkSessionForCurrentDevice() async -> Bool {
+        guard isSignedIn, !token.isEmpty else { return false }
+        let body: [String: Any] = [
+            "device_name": deviceDisplayName,
+            "platform": platformName,
+        ]
+        guard let (data, status) = try? await workerRequest(baseURL: serverURL, method: "POST", path: "/v1/session/fork", body: body, bearer: token),
+              status == 200 else {
+            return false
+        }
+        struct ForkResp: Decodable {
+            let token: String
+        }
+        guard let resp = try? JSONDecoder().decode(ForkResp.self, from: data),
+              !resp.token.isEmpty else {
+            return false
+        }
+        self.token = resp.token
+        savePersistedSession()
+        return true
     }
 
     // MARK: - Custom Media Library Folders
@@ -454,7 +492,7 @@ final class CloudSyncManager: ObservableObject {
         return localState.playbackProgress[path]
     }
 
-    func recordPlaybackProgress(path: String, position: Double, duration: Double, pushImmediately: Bool) {
+    func recordPlaybackProgress(path: String, position: Double, duration: Double, pushImmediately: Bool, useBackgroundTask: Bool = false) {
         guard !path.isEmpty, duration > 30, position >= 0 else { return }
         let now = Int(Date().timeIntervalSince1970)
         // If near completion (>=96% or last 30s), reset saved position to 0 while recording completion timestamp.
@@ -471,8 +509,29 @@ final class CloudSyncManager: ObservableObject {
 
         if pushImmediately && isSignedIn {
             progressSyncTask?.cancel()
-            progressSyncTask = Task { [weak self] in
-                try? await self?.syncNow(mode: .merge)
+            if useBackgroundTask {
+                var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+                bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "OpenListSyncProgress") {
+                    if bgTaskID != .invalid {
+                        let idToEnd = bgTaskID
+                        bgTaskID = .invalid
+                        UIApplication.shared.endBackgroundTask(idToEnd)
+                    }
+                }
+                progressSyncTask = Task { [weak self] in
+                    defer {
+                        if bgTaskID != .invalid {
+                            let idToEnd = bgTaskID
+                            bgTaskID = .invalid
+                            UIApplication.shared.endBackgroundTask(idToEnd)
+                        }
+                    }
+                    try? await self?.syncNow(mode: .merge)
+                }
+            } else {
+                progressSyncTask = Task { [weak self] in
+                    try? await self?.syncNow(mode: .merge)
+                }
             }
         }
     }
@@ -1157,6 +1216,7 @@ final class CloudSyncManager: ObservableObject {
             "base_revision": baseRevision,
             "ciphertext": ciphertext,
             "device_name": deviceDisplayName,
+            "platform": platformName,
         ]
         let (data, status) = try await workerRequest(baseURL: serverURL, method: "PUT", path: "/v1/sync", body: body, bearer: token)
         if status == 401 {

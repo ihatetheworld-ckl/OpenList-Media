@@ -37,35 +37,141 @@ struct MPVTrack: Identifiable, Hashable {
     }
 }
 
-enum MediaAspectFillPreferenceStore {
-    private static let mapKey = "openlist.mediaAspectFillPrefs"
-    private static let orderKey = "openlist.mediaAspectFillOrder"
-    private static let maxEntries = 500
+struct TrackSelectionPreference: Codable, Equatable {
+    var trackID: Int?
+    var lang: String?
+    var title: String?
+    var codec: String?
+    var isExternal: Bool
+    var isDisabled: Bool
+}
 
-    static func preferredFillScreen(for videoPath: String) -> Bool {
-        let key = videoPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty,
-              let dict = UserDefaults.standard.dictionary(forKey: mapKey) as? [String: Bool] else {
-            return false
-        }
-        return dict[key] ?? false
+struct MediaPlaybackPreference: Codable, Equatable {
+    var isFillScreen: Bool?
+    var playbackSpeed: Double?
+    var subPosOffset: Int?
+    var audioTrack: TrackSelectionPreference?
+    var subtitleTrack: TrackSelectionPreference?
+    var updatedAt: Int
+}
+
+enum MediaPlaybackPreferenceStore {
+    private static let fileMapKey = "openlist.mediaPlaybackPrefs.v2"
+    private static let dirMapKey = "openlist.dirPlaybackPrefs.v2"
+    private static let legacyFillMapKey = "openlist.mediaAspectFillPrefs"
+    private static let maxFileEntries = 500
+    private static let maxDirEntries = 200
+
+    private static func normalizePath(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func saveFillScreen(_ fill: Bool, for videoPath: String) {
-        let key = videoPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
-        let defaults = UserDefaults.standard
-        var dict = (defaults.dictionary(forKey: mapKey) as? [String: Bool]) ?? [:]
-        var order = defaults.stringArray(forKey: orderKey) ?? []
-        dict[key] = fill
-        order.removeAll { $0 == key }
-        order.append(key)
-        while order.count > maxEntries {
-            let evicted = order.removeFirst()
-            dict.removeValue(forKey: evicted)
+    private static func parentDirectory(for path: String) -> String? {
+        let dir = (path as NSString).deletingLastPathComponent
+        guard !dir.isEmpty, dir != "/" else { return nil }
+        return dir
+    }
+
+    private static func loadMap(forKey key: String) -> [String: MediaPlaybackPreference] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let dict = try? JSONDecoder().decode([String: MediaPlaybackPreference].self, from: data) else {
+            return [:]
         }
-        defaults.set(dict, forKey: mapKey)
-        defaults.set(order, forKey: orderKey)
+        return dict
+    }
+
+    private static func saveMap(_ dict: [String: MediaPlaybackPreference], forKey key: String, maxEntries: Int) {
+        var trimmed = dict
+        if trimmed.count > maxEntries {
+            let sortedKeys = trimmed.sorted { $0.value.updatedAt < $1.value.updatedAt }.map(\.key)
+            for evicted in sortedKeys.prefix(trimmed.count - maxEntries) {
+                trimmed.removeValue(forKey: evicted)
+            }
+        }
+        if let data = try? JSONEncoder().encode(trimmed) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    static func resolvedPreference(for videoPath: String) -> (pref: MediaPlaybackPreference, isExactFile: Bool) {
+        let path = normalizePath(videoPath)
+        guard !path.isEmpty else {
+            return (MediaPlaybackPreference(updatedAt: 0), false)
+        }
+        let fileMap = loadMap(forKey: fileMapKey)
+        let dirMap = loadMap(forKey: dirMapKey)
+        let legacyFill = (UserDefaults.standard.dictionary(forKey: legacyFillMapKey) as? [String: Bool])?[path]
+
+        let filePref = fileMap[path]
+        let dirPref = parentDirectory(for: path).flatMap { dirMap[$0] }
+
+        let merged = MediaPlaybackPreference(
+            isFillScreen: filePref?.isFillScreen ?? legacyFill ?? dirPref?.isFillScreen,
+            playbackSpeed: filePref?.playbackSpeed ?? dirPref?.playbackSpeed,
+            subPosOffset: filePref?.subPosOffset ?? dirPref?.subPosOffset,
+            audioTrack: filePref?.audioTrack ?? dirPref?.audioTrack,
+            subtitleTrack: filePref?.subtitleTrack ?? dirPref?.subtitleTrack,
+            updatedAt: max(filePref?.updatedAt ?? 0, dirPref?.updatedAt ?? 0)
+        )
+        return (merged, filePref != nil)
+    }
+
+    static func update(for videoPath: String, _ mutate: (inout MediaPlaybackPreference) -> Void) {
+        let path = normalizePath(videoPath)
+        guard !path.isEmpty else { return }
+        let now = Int(Date().timeIntervalSince1970)
+
+        var fileMap = loadMap(forKey: fileMapKey)
+        var fileEntry = fileMap[path] ?? MediaPlaybackPreference(updatedAt: now)
+        mutate(&fileEntry)
+        fileEntry.updatedAt = now
+        fileMap[path] = fileEntry
+        saveMap(fileMap, forKey: fileMapKey, maxEntries: maxFileEntries)
+
+        if let dir = parentDirectory(for: path) {
+            var dirMap = loadMap(forKey: dirMapKey)
+            var dirEntry = dirMap[dir] ?? MediaPlaybackPreference(updatedAt: now)
+            mutate(&dirEntry)
+            dirEntry.updatedAt = now
+            dirMap[dir] = dirEntry
+            saveMap(dirMap, forKey: dirMapKey, maxEntries: maxDirEntries)
+        }
+    }
+
+    static func matchTrack(_ pref: TrackSelectionPreference, in tracks: [MPVTrack], preferExactID: Bool) -> MPVTrack? {
+        func sameOptional(_ a: String?, _ b: String?) -> Bool {
+            let la = (a ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lb = (b ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !la.isEmpty && !lb.isEmpty && la == lb
+        }
+
+        if preferExactID, let tid = pref.trackID,
+           let exact = tracks.first(where: { $0.id == tid && $0.isExternal == pref.isExternal }) {
+            let prefLang = (pref.lang ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let trackLang = (exact.lang ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefLang.isEmpty || trackLang.isEmpty || sameOptional(prefLang, trackLang) {
+                return exact
+            }
+        }
+        if let byLangTitleExt = tracks.first(where: {
+            $0.isExternal == pref.isExternal
+                && sameOptional($0.lang, pref.lang)
+                && sameOptional($0.title, pref.title)
+        }) {
+            return byLangTitleExt
+        }
+        if let byLangExt = tracks.first(where: {
+            $0.isExternal == pref.isExternal && sameOptional($0.lang, pref.lang)
+        }) {
+            return byLangExt
+        }
+        if let byTitle = tracks.first(where: { sameOptional($0.title, pref.title) }) {
+            return byTitle
+        }
+        if preferExactID, let tid = pref.trackID {
+            return tracks.first(where: { $0.id == tid })
+        }
+        return nil
     }
 }
 
@@ -95,7 +201,7 @@ final class MPVPlayerState: ObservableObject {
 
     var mediaPath: String = ""
     weak var controller: MPVMetalViewController?
-    var onProgressUpdate: ((Double, Double, Bool) -> Void)?
+    var onProgressUpdate: ((Double, Double, Bool, Bool) -> Void)?
 
     var formattedSpeed: String? {
         guard cacheSpeedBytesPerSec > 1024 else { return nil }
@@ -125,41 +231,103 @@ final class MPVPlayerState: ObservableObject {
         controller?.seekRelative(delta)
     }
 
-    func setSpeed(_ speed: Double) {
+    func setSpeed(_ speed: Double, persist: Bool = true) {
         playbackSpeed = speed
-        controller?.setSpeed(speed)
+        if persist && !mediaPath.isEmpty {
+            MediaPlaybackPreferenceStore.update(for: mediaPath) { pref in
+                pref.playbackSpeed = speed
+            }
+        }
+        controller?.setSpeed(speed, rememberForRecovery: persist)
     }
 
     func selectAudio(_ id: Int) {
         selectedAudioID = id
-        controller?.setAudioTrack(id)
+        let track = audioTracks.first(where: { $0.id == id })
+        let pref = TrackSelectionPreference(
+            trackID: id,
+            lang: track?.lang,
+            title: track?.title,
+            codec: track?.codec,
+            isExternal: track?.isExternal ?? false,
+            isDisabled: false
+        )
+        if !mediaPath.isEmpty {
+            MediaPlaybackPreferenceStore.update(for: mediaPath) { entry in
+                entry.audioTrack = pref
+            }
+        }
+        controller?.setAudioTrack(id, preference: pref)
     }
 
     func selectSubtitle(_ id: Int?) {
         selectedSubtitleID = id
-        controller?.setSubtitleTrack(id)
+        let pref: TrackSelectionPreference
+        if let id {
+            let track = subtitleTracks.first(where: { $0.id == id })
+            pref = TrackSelectionPreference(
+                trackID: id,
+                lang: track?.lang,
+                title: track?.title,
+                codec: track?.codec,
+                isExternal: track?.isExternal ?? false,
+                isDisabled: false
+            )
+        } else {
+            pref = TrackSelectionPreference(
+                trackID: nil,
+                lang: nil,
+                title: nil,
+                codec: nil,
+                isExternal: false,
+                isDisabled: true
+            )
+        }
+        if !mediaPath.isEmpty {
+            MediaPlaybackPreferenceStore.update(for: mediaPath) { entry in
+                entry.subtitleTrack = pref
+            }
+        }
+        controller?.setSubtitleTrack(id, preference: pref)
     }
 
-    func configureInitialAspectFill(for videoPath: String) {
+    func configureInitialPreferences(for videoPath: String) {
         mediaPath = videoPath
-        isFillScreen = MediaAspectFillPreferenceStore.preferredFillScreen(for: videoPath)
+        let resolved = MediaPlaybackPreferenceStore.resolvedPreference(for: videoPath).pref
+        isFillScreen = resolved.isFillScreen ?? false
+        subPosOffset = resolved.subPosOffset ?? 0
+        if let speed = resolved.playbackSpeed, speed >= 0.5 && speed <= 4.0 {
+            playbackSpeed = speed
+        }
     }
 
     func toggleAspectFill() {
         isFillScreen.toggle()
         if !mediaPath.isEmpty {
-            MediaAspectFillPreferenceStore.saveFillScreen(isFillScreen, for: mediaPath)
+            MediaPlaybackPreferenceStore.update(for: mediaPath) { entry in
+                entry.isFillScreen = isFillScreen
+            }
         }
         controller?.setAspectFill(isFillScreen, subPosOffset: subPosOffset)
     }
 
     func adjustSubtitlePosition(delta: Int) {
         subPosOffset = max(-24, min(12, subPosOffset + delta))
+        if !mediaPath.isEmpty {
+            MediaPlaybackPreferenceStore.update(for: mediaPath) { entry in
+                entry.subPosOffset = subPosOffset
+            }
+        }
         controller?.applySubtitleLayout(isFillScreen: isFillScreen, subPosOffset: subPosOffset)
     }
 
     func resetSubtitlePosition() {
         subPosOffset = 0
+        if !mediaPath.isEmpty {
+            MediaPlaybackPreferenceStore.update(for: mediaPath) { entry in
+                entry.subPosOffset = 0
+            }
+        }
         controller?.applySubtitleLayout(isFillScreen: isFillScreen, subPosOffset: 0)
     }
 
@@ -217,8 +385,21 @@ final class MPVMetalViewController: UIViewController {
     private var isPausedRaw = false
     private var isFillScreenRaw = false
     private var subPosOffsetRaw: Int = 0
-    private var isVideoSuspendedForBackground = false
-    private var wasPlayingBeforeBackground = false
+    private var playbackSpeedRaw: Double = 1.0
+    private var initialAudioPref: TrackSelectionPreference?
+    private var initialSubtitlePref: TrackSelectionPreference?
+    private var preferExactTrackID = false
+    private var hasAppliedTrackPreferences = false
+    private var isAppInactiveOrBackground = false
+    private var isInBackground = false
+    private var wasPlayingBeforeSuspend = false
+    private var needsStreamRecoveryOnForeground = false
+    private var backgroundEnteredAt: Date?
+    private var lastForegroundResumedAt: Date?
+    private var backgroundSavedPosition: Double = 0
+    private var isRecoveringStream = false
+    private var recoveryAttemptsSinceForeground = 0
+    private var foregroundStallWatchdog: DispatchWorkItem?
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var lastSyncedDrawableSize: CGSize = .zero
     private var lastSyncedScale: CGFloat = 0
@@ -249,7 +430,15 @@ final class MPVMetalViewController: UIViewController {
     init(item: PlaybackItem, state: MPVPlayerState) {
         self.item = item
         self.state = state
-        self.isFillScreenRaw = MediaAspectFillPreferenceStore.preferredFillScreen(for: item.videoPath)
+        let resolved = MediaPlaybackPreferenceStore.resolvedPreference(for: item.videoPath)
+        self.isFillScreenRaw = resolved.pref.isFillScreen ?? false
+        self.subPosOffsetRaw = resolved.pref.subPosOffset ?? 0
+        if let speed = resolved.pref.playbackSpeed, speed >= 0.5 && speed <= 4.0 {
+            self.playbackSpeedRaw = speed
+        }
+        self.initialAudioPref = resolved.pref.audioTrack
+        self.initialSubtitlePref = resolved.pref.subtitleTrack
+        self.preferExactTrackID = resolved.isExactFile
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -287,7 +476,7 @@ final class MPVMetalViewController: UIViewController {
         let initialPath = item.videoPath
         Task { @MainActor [weak self] in
             self?.state.controller = self
-            self?.state.configureInitialAspectFill(for: initialPath)
+            self?.state.configureInitialPreferences(for: initialPath)
             self?.state.fileSizeText = initialFileSize
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -354,7 +543,7 @@ final class MPVMetalViewController: UIViewController {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let targetSize = self.lastSyncedDrawableSize
-            let suspended = self.isVideoSuspendedForBackground
+            let suspended = self.isAppInactiveOrBackground
             guard !suspended, targetSize.width > 1, targetSize.height > 1 else { return }
             self.queue.async { [weak self] in
                 self?.syncMPVOutputSize(targetPixelSize: targetSize, allowRetry: true)
@@ -410,7 +599,7 @@ final class MPVMetalViewController: UIViewController {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
                 guard let self else { return }
                 let freshSize = self.lastSyncedDrawableSize
-                let suspended = self.isVideoSuspendedForBackground
+                let suspended = self.isAppInactiveOrBackground
                 guard !suspended, freshSize.width > 1, freshSize.height > 1 else { return }
                 self.queue.async { [weak self] in
                     self?.syncMPVOutputSize(targetPixelSize: freshSize, allowRetry: false)
@@ -421,6 +610,9 @@ final class MPVMetalViewController: UIViewController {
 
     private func registerLifecycleObservers() {
         let nc = NotificationCenter.default
+        let resign = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleWillResignActive()
+        }
         let bg = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.handleDidEnterBackground()
         }
@@ -430,7 +622,7 @@ final class MPVMetalViewController: UIViewController {
         let active = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.handleDidBecomeActive()
         }
-        lifecycleObservers = [bg, willFg, active]
+        lifecycleObservers = [resign, bg, willFg, active]
     }
 
     private func removeLifecycleObservers() {
@@ -441,20 +633,88 @@ final class MPVMetalViewController: UIViewController {
         lifecycleObservers.removeAll()
     }
 
-    private func handleDidEnterBackground() {
-        guard !isVideoSuspendedForBackground else { return }
-        isVideoSuspendedForBackground = true
-        wasPlayingBeforeBackground = !isPausedRaw
+    private func persistProgressNow(pushToCloud: Bool, useBackgroundTask: Bool) {
+        let fallbackPos = state.currentTime
+        let fallbackDur = state.duration
+        queue.async { [weak self] in
+            guard let self else { return }
+            var pos = self.latestPos
+            var dur = self.latestDuration
+            if let handle = self.mpv, !self.isDestroyed {
+                var livePos: Double = 0
+                if mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &livePos) >= 0 && livePos.isFinite && livePos > 0 {
+                    pos = livePos
+                    self.latestPos = livePos
+                }
+                if dur <= 30 {
+                    var liveDur: Double = 0
+                    if mpv_get_property(handle, "duration", MPV_FORMAT_DOUBLE, &liveDur) >= 0 && liveDur.isFinite && liveDur > 0 {
+                        dur = liveDur
+                        self.latestDuration = liveDur
+                    }
+                }
+            }
+            if pos < 3 && fallbackPos >= 3 { pos = fallbackPos }
+            if dur <= 30 && fallbackDur > 30 { dur = fallbackDur }
+            if pos >= 3 {
+                self.backgroundSavedPosition = max(self.backgroundSavedPosition, pos)
+            }
+            guard dur > 30, pos >= 3 else { return }
+            DispatchQueue.main.async {
+                self.state.onProgressUpdate?(pos, dur, pushToCloud, useBackgroundTask)
+            }
+        }
+    }
+
+    private func handleWillResignActive() {
+        guard !isDestroyed else { return }
+        foregroundStallWatchdog?.cancel()
+        foregroundStallWatchdog = nil
+        if !isAppInactiveOrBackground {
+            isAppInactiveOrBackground = true
+            wasPlayingBeforeSuspend = !isPausedRaw
+        }
+        persistProgressNow(pushToCloud: false, useBackgroundTask: false)
+        // Pause promptly so Metal/MoltenVK stops submitting frames before entering background,
+        // while keeping the VideoToolbox decoder & 320 MiB RAM cache intact (NO vid=no!).
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDestroyed else { return }
             mpv_set_property_string(handle, "pause", "yes")
-            mpv_set_property_string(handle, "vid", "no")
+        }
+    }
+
+    private func handleDidEnterBackground() {
+        backgroundEnteredAt = Date()
+        if !isAppInactiveOrBackground {
+            isAppInactiveOrBackground = true
+            wasPlayingBeforeSuspend = !isPausedRaw
+        }
+        guard !isInBackground else { return }
+        isInBackground = true
+        let fallbackPos = max(latestPos, state.currentTime)
+        if fallbackPos >= 3 {
+            backgroundSavedPosition = max(backgroundSavedPosition, fallbackPos)
+        }
+        persistProgressNow(pushToCloud: true, useBackgroundTask: true)
+        queue.sync { [weak self] in
+            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            var livePos: Double = 0
+            if mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &livePos) >= 0 && livePos.isFinite && livePos >= 3 {
+                self.latestPos = livePos
+                self.backgroundSavedPosition = max(self.backgroundSavedPosition, livePos)
+            }
+            mpv_set_property_string(handle, "pause", "yes")
         }
     }
 
     private func handleWillEnterForeground() {
         view.layoutIfNeeded()
-        syncMetalDrawableSize()
+        syncMetalDrawableSize(triggerReconfig: false)
+        let proxy = localProxy
+        Task.detached(priority: .userInitiated) {
+            try? await OpenListServerManager.shared.ensureHealthyOnForeground()
+            _ = await proxy?.ensureListenerAliveOnForeground()
+        }
         if UIApplication.shared.applicationState == .active {
             resumeVideoAfterForegroundIfNeeded()
         }
@@ -465,25 +725,170 @@ final class MPVMetalViewController: UIViewController {
     }
 
     private func resumeVideoAfterForegroundIfNeeded() {
-        guard isVideoSuspendedForBackground else { return }
-        isVideoSuspendedForBackground = false
-        let shouldResume = wasPlayingBeforeBackground
-        let fill = isFillScreenRaw
-        let offset = subPosOffsetRaw
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self else { return }
-            self.view.layoutIfNeeded()
-            self.lastSyncedDrawableSize = .zero
-            self.syncMetalDrawableSize(triggerReconfig: false)
-            self.queue.async { [weak self] in
-                guard let self, let handle = self.mpv, !self.isDestroyed else { return }
-                mpv_set_property_string(handle, "vid", "auto")
-                self.applySubtitleOptionsOnQueue(handle, fill: fill, offset: offset)
-                if shouldResume {
-                    mpv_set_property_string(handle, "pause", "no")
+        guard isAppInactiveOrBackground else { return }
+        let wasInBackground = isInBackground
+        isAppInactiveOrBackground = false
+        isInBackground = false
+        lastForegroundResumedAt = Date()
+        recoveryAttemptsSinceForeground = 0
+        configureAudioSession()
+
+        let shouldResume = wasPlayingBeforeSuspend
+        let mustHardRecover = needsStreamRecoveryOnForeground
+        needsStreamRecoveryOnForeground = false
+
+        if mustHardRecover {
+            recoverStreamFromSavedPosition(shouldResume: shouldResume)
+            return
+        }
+
+        // Fast path: decoder, vid track, and 320 MiB mpv RAM cache stayed alive — resume instantaneously!
+        view.layoutIfNeeded()
+        syncMetalDrawableSize(triggerReconfig: true, forceReconfigCheck: wasInBackground)
+
+        let startCheckPos = max(backgroundSavedPosition, latestPos)
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            if shouldResume {
+                mpv_set_property_string(handle, "pause", "no")
+            }
+        }
+
+        if wasInBackground {
+            let proxy = localProxy
+            Task { @MainActor [weak self] in
+                try? await OpenListServerManager.shared.ensureHealthyOnForeground()
+                let rebound = await proxy?.ensureListenerAliveOnForeground() ?? true
+                if !rebound, let self, !self.isDestroyed {
+                    self.recoverStreamFromSavedPosition(shouldResume: shouldResume)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            if shouldResume {
+                foregroundStallWatchdog?.cancel()
+                let watchdog = DispatchWorkItem { [weak self] in
+                    guard let self, !self.isAppInactiveOrBackground, !self.isRecoveringStream else { return }
+                    self.queue.async { [weak self] in
+                        guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+                        var eofReached: Int32 = 0
+                        mpv_get_property(handle, "eof-reached", MPV_FORMAT_FLAG, &eofReached)
+                        var livePos: Double = self.latestPos
+                        mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &livePos)
+                        var cacheDur: Double = 0
+                        mpv_get_property(handle, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &cacheDur)
+                        let isUnrecoverableEOF = eofReached != 0 && self.latestDuration > 30 && livePos < self.latestDuration - 10
+                        let stalledEmptyCache = abs(livePos - startCheckPos) < 0.25 && cacheDur < 1.5 && self.state.isBuffering
+                        if isUnrecoverableEOF || stalledEmptyCache {
+                            DispatchQueue.main.async {
+                                self.recoverStreamFromSavedPosition(shouldResume: shouldResume)
+                            }
+                        }
+                    }
+                }
+                foregroundStallWatchdog = watchdog
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: watchdog)
+            }
+        }
+    }
+
+    private func makeUpstreamRefresher(for videoPath: String) -> @Sendable () async -> URL? {
+        return {
+            guard let client = try? await OpenListClient.connect(
+                OpenListConstants.makeLocalLoopbackSession(requestTimeout: 10, resourceTimeout: 20),
+                password: await MainActor.run { OpenListServerManager.shared.adminPassword() }
+            ),
+               let details = try? await client.file(at: videoPath) else {
+                return nil
+            }
+            return client.originalURL(for: videoPath, details: details)
+        }
+    }
+
+    private func recoverStreamFromSavedPosition(shouldResume: Bool) {
+        guard !isRecoveringStream, !isDestroyed, recoveryAttemptsSinceForeground < 2 else { return }
+        isRecoveringStream = true
+        recoveryAttemptsSinceForeground += 1
+        foregroundStallWatchdog?.cancel()
+        foregroundStallWatchdog = nil
+
+        let targetItem = self.item
+        let savedPos = max(backgroundSavedPosition, latestPos, state.currentTime)
+        let knownDur = max(latestDuration, state.duration)
+        let resumePos: Double
+        if knownDur > 30 && savedPos >= knownDur - 5 {
+            resumePos = max(0, knownDur - 15)
+        } else {
+            resumePos = max(0, savedPos)
+        }
+
+        state.isBuffering = true
+        state.errorMessage = nil
+
+        Task { @MainActor [weak self] in
+            defer { self?.isRecoveringStream = false }
+            guard let self, !self.isDestroyed else { return }
+
+            try? await OpenListServerManager.shared.ensureHealthyOnForeground()
+
+            var freshUpstreamURL = targetItem.videoURL
+            var freshFileSize = targetItem.fileSize
+            if let client = try? await OpenListClient.connect(
+                OpenListConstants.makeLocalLoopbackSession(requestTimeout: 10, resourceTimeout: 20),
+                password: OpenListServerManager.shared.adminPassword()
+            ),
+               let details = try? await client.file(at: targetItem.videoPath) {
+                freshUpstreamURL = client.originalURL(for: targetItem.videoPath, details: details)
+                if details.size > 0 {
+                    freshFileSize = details.size
+                }
+            }
+
+            let oldProxy = self.localProxy
+            self.localProxy = nil
+            oldProxy?.stop()
+
+            var playURL = freshUpstreamURL
+            var newProxy: LocalPlaybackProxy?
+            if freshFileSize > 0 {
+                let is115 = OpenListClient.is115Playback(path: targetItem.videoPath, rawURL: freshUpstreamURL)
+                let proxy = LocalPlaybackProxy(
+                    upstreamURL: freshUpstreamURL,
+                    fileSize: freshFileSize,
+                    fileName: targetItem.title,
+                    chunkSize: 4 * 1024 * 1024,
+                    maxChunks: 8,
+                    prefetchAhead: is115 ? 2 : 4,
+                    refreshUpstreamURL: self.makeUpstreamRefresher(for: targetItem.videoPath)
+                )
+                if let startedURL = try? await proxy.start() {
+                    newProxy = proxy
+                    playURL = startedURL
+                } else {
+                    proxy.stop()
+                }
+            }
+
+            guard !self.isDestroyed else {
+                newProxy?.stop()
+                return
+            }
+            self.localProxy = newProxy
+
+            self.queue.async { [weak self] in
+                guard let self, let handle = self.mpv, !self.isDestroyed else {
+                    newProxy?.stop()
+                    return
+                }
+                self.hasAppliedTrackPreferences = false
+                let startStr = resumePos >= 3 ? String(format: "%.1f", resumePos) : "none"
+                mpv_set_property_string(handle, "start", startStr)
+                self.runCommand(handle, "loadfile", [playURL.absoluteString, "replace"])
+                var speed = self.playbackSpeedRaw
+                mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speed)
+                mpv_set_property_string(handle, "vid", "auto")
+                self.applySubtitleOptionsOnQueue(handle, fill: self.isFillScreenRaw, offset: self.subPosOffsetRaw)
+                mpv_set_property_string(handle, "pause", shouldResume ? "no" : "yes")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 self?.scheduleVideoOutputSync(delay: 0.0)
             }
         }
@@ -568,7 +973,7 @@ final class MPVMetalViewController: UIViewController {
         checkError(mpv_set_option_string(handle, "stream-buffer-size", "4MiB"))
         checkError(mpv_set_option_string(handle, "cache-pause", "yes"))
         checkError(mpv_set_option_string(handle, "cache-pause-initial", "yes"))
-        checkError(mpv_set_option_string(handle, "cache-pause-wait", "5"))
+        checkError(mpv_set_option_string(handle, "cache-pause-wait", "1.5"))
         checkError(mpv_set_option_string(handle, "demuxer-hysteresis-secs", "8"))
         checkError(mpv_set_option_string(handle, "network-timeout", "30"))
         checkError(mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,tcp_nodelay=1"))
@@ -588,13 +993,18 @@ final class MPVMetalViewController: UIViewController {
         checkError(mpv_set_option_string(handle, "subs-match-os-language", "yes"))
         checkError(mpv_set_option_string(handle, "subs-fallback", "yes"))
         let initialFill = isFillScreenRaw
+        let initialOffset = subPosOffsetRaw
+        let initialSubPos = max(60, min(100, (initialFill ? 94 : 98) + initialOffset))
+        if abs(playbackSpeedRaw - 1.0) > 0.01 {
+            checkError(mpv_set_option_string(handle, "speed", String(format: "%.2f", playbackSpeedRaw)))
+        }
         checkError(mpv_set_option_string(handle, "panscan", initialFill ? "1.0" : "0.0"))
         checkError(mpv_set_option_string(handle, "blend-subtitles", "no"))
         checkError(mpv_set_option_string(handle, "sub-scale-by-window", "yes"))
         checkError(mpv_set_option_string(handle, "sub-use-margins", "yes"))
         checkError(mpv_set_option_string(handle, "sub-ass-force-margins", initialFill ? "yes" : "no"))
         checkError(mpv_set_option_string(handle, "stretch-image-subs-to-screen", initialFill ? "yes" : "no"))
-        checkError(mpv_set_option_string(handle, "sub-pos", initialFill ? "94" : "98"))
+        checkError(mpv_set_option_string(handle, "sub-pos", "\(initialSubPos)"))
         checkError(mpv_set_option_string(handle, "force-media-title", item.title))
 
         if !item.subtitles.isEmpty {
@@ -652,7 +1062,8 @@ final class MPVMetalViewController: UIViewController {
             fileName: targetItem.title,
             chunkSize: 4 * 1024 * 1024,
             maxChunks: 8,
-            prefetchAhead: is115 ? 2 : 4
+            prefetchAhead: is115 ? 2 : 4,
+            refreshUpstreamURL: makeUpstreamRefresher(for: targetItem.videoPath)
         )
         self.localProxy = proxy
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -699,24 +1110,33 @@ final class MPVMetalViewController: UIViewController {
         }
     }
 
-    func setSpeed(_ speed: Double) {
+    func setSpeed(_ speed: Double, rememberForRecovery: Bool = true) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            if rememberForRecovery {
+                self.playbackSpeedRaw = speed
+            }
             var value = speed
             mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &value)
         }
     }
 
-    func setAudioTrack(_ id: Int) {
+    func setAudioTrack(_ id: Int, preference: TrackSelectionPreference? = nil) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            if let preference {
+                self.initialAudioPref = preference
+            }
             mpv_set_property_string(handle, "aid", "\(id)")
         }
     }
 
-    func setSubtitleTrack(_ id: Int?) {
+    func setSubtitleTrack(_ id: Int?, preference: TrackSelectionPreference? = nil) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDestroyed else { return }
+            if let preference {
+                self.initialSubtitlePref = preference
+            }
             if let id {
                 mpv_set_property_string(handle, "sid", "\(id)")
             } else {
@@ -758,12 +1178,16 @@ final class MPVMetalViewController: UIViewController {
         if Thread.isMainThread {
             pendingResizeWorkItem?.cancel()
             pendingResizeWorkItem = nil
+            foregroundStallWatchdog?.cancel()
+            foregroundStallWatchdog = nil
             removeLifecycleObservers()
             UIApplication.shared.isIdleTimerDisabled = false
         } else {
             DispatchQueue.main.async { [weak self] in
                 self?.pendingResizeWorkItem?.cancel()
                 self?.pendingResizeWorkItem = nil
+                self?.foregroundStallWatchdog?.cancel()
+                self?.foregroundStallWatchdog = nil
                 self?.removeLifecycleObservers()
                 UIApplication.shared.isIdleTimerDisabled = false
             }
@@ -774,14 +1198,14 @@ final class MPVMetalViewController: UIViewController {
         queue.async { [weak self] in
             guard let self, !self.isDestroyed, let handle = self.mpv else { return }
             self.isDestroyed = true
-            let finalPos = self.latestPos
+            let finalPos = max(self.latestPos, self.backgroundSavedPosition)
             let finalDur = self.latestDuration
             mpv_set_wakeup_callback(handle, nil, nil)
             self.mpv = nil
             mpv_terminate_destroy(handle)
             if finalDur > 30 && finalPos >= 3 {
                 DispatchQueue.main.async {
-                    self.state.onProgressUpdate?(finalPos, finalDur, true)
+                    self.state.onProgressUpdate?(finalPos, finalDur, true, true)
                 }
             }
         }
@@ -791,12 +1215,16 @@ final class MPVMetalViewController: UIViewController {
         if Thread.isMainThread {
             pendingResizeWorkItem?.cancel()
             pendingResizeWorkItem = nil
+            foregroundStallWatchdog?.cancel()
+            foregroundStallWatchdog = nil
             removeLifecycleObservers()
             UIApplication.shared.isIdleTimerDisabled = false
         } else {
             DispatchQueue.main.async { [weak self] in
                 self?.pendingResizeWorkItem?.cancel()
                 self?.pendingResizeWorkItem = nil
+                self?.foregroundStallWatchdog?.cancel()
+                self?.foregroundStallWatchdog = nil
                 self?.removeLifecycleObservers()
                 UIApplication.shared.isIdleTimerDisabled = false
             }
@@ -811,7 +1239,7 @@ final class MPVMetalViewController: UIViewController {
             guard !isDestroyed, let handle = mpv else { return }
             isDestroyed = true
             didTearDown = true
-            finalPos = latestPos
+            finalPos = max(latestPos, backgroundSavedPosition)
             finalDur = latestDuration
             mpv_set_wakeup_callback(handle, nil, nil)
             mpv = nil
@@ -820,11 +1248,11 @@ final class MPVMetalViewController: UIViewController {
         if didTearDown && finalDur > 30 && finalPos >= 3 {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    self.state.onProgressUpdate?(finalPos, finalDur, true)
+                    self.state.onProgressUpdate?(finalPos, finalDur, true, false)
                 }
             } else {
                 DispatchQueue.main.async {
-                    self.state.onProgressUpdate?(finalPos, finalDur, true)
+                    self.state.onProgressUpdate?(finalPos, finalDur, true, false)
                 }
             }
         }
@@ -858,12 +1286,31 @@ final class MPVMetalViewController: UIViewController {
                         }
                     }
                 case MPV_EVENT_END_FILE:
-                    if let endInfo = UnsafePointer<mpv_event_end_file>(OpaquePointer(event.pointee.data))?.pointee,
-                       endInfo.reason == MPV_END_FILE_REASON_ERROR {
-                        let msg = String(cString: mpv_error_string(endInfo.error))
-                        DispatchQueue.main.async {
-                            self.state.isBuffering = false
-                            self.state.errorMessage = "原画流播放失败：\(msg)"
+                    if let endInfo = UnsafePointer<mpv_event_end_file>(OpaquePointer(event.pointee.data))?.pointee {
+                        let isErr = endInfo.reason == MPV_END_FILE_REASON_ERROR
+                        let isUnexpectedEOF = endInfo.reason == MPV_END_FILE_REASON_EOF
+                            && self.latestDuration > 30
+                            && self.latestPos > 3
+                            && self.latestPos < self.latestDuration - 10
+                        if isErr || isUnexpectedEOF {
+                            let errCode = endInfo.error
+                            let msg = isErr ? String(cString: mpv_error_string(errCode)) : "流意外断开"
+                            DispatchQueue.main.async {
+                                if self.isRecoveringStream { return }
+                                if self.isAppInactiveOrBackground {
+                                    self.needsStreamRecoveryOnForeground = true
+                                    return
+                                }
+                                let recentlyResumed = self.lastForegroundResumedAt.map { Date().timeIntervalSince($0) < 12 } ?? false
+                                if recentlyResumed && self.recoveryAttemptsSinceForeground < 2 {
+                                    self.recoverStreamFromSavedPosition(shouldResume: self.wasPlayingBeforeSuspend || !self.isPausedRaw)
+                                    return
+                                }
+                                if isErr {
+                                    self.state.isBuffering = false
+                                    self.state.errorMessage = "原画流播放失败：\(msg)"
+                                }
+                            }
                         }
                     }
                 case MPV_EVENT_PROPERTY_CHANGE:
@@ -901,8 +1348,8 @@ final class MPVMetalViewController: UIViewController {
             let dur = latestDuration
             DispatchQueue.main.async {
                 self.state.isPaused = paused
-                if paused && dur > 30 && pos >= 3 && !self.isVideoSuspendedForBackground {
-                    self.state.onProgressUpdate?(pos, dur, true)
+                if paused && dur > 30 && pos >= 3 && !self.isAppInactiveOrBackground {
+                    self.state.onProgressUpdate?(pos, dur, true, false)
                 }
             }
         case "paused-for-cache":
@@ -911,11 +1358,14 @@ final class MPVMetalViewController: UIViewController {
         case "time-pos":
             let pos = UnsafePointer<Double>(OpaquePointer(data)).pointee
             latestPos = pos
-            if now - lastProgressEmit >= 15.0 && pos >= 3 && latestDuration > 30 {
+            if pos >= 3 {
+                backgroundSavedPosition = max(backgroundSavedPosition, pos)
+            }
+            if now - lastProgressEmit >= 5.0 && pos >= 3 && latestDuration > 30 {
                 lastProgressEmit = now
                 let dur = latestDuration
                 DispatchQueue.main.async {
-                    self.state.onProgressUpdate?(pos, dur, false)
+                    self.state.onProgressUpdate?(pos, dur, false, false)
                 }
             }
             guard now - lastTimePublish >= 0.5 else { return }
@@ -1064,6 +1514,27 @@ final class MPVMetalViewController: UIViewController {
                 if selected { selectedSub = id }
             }
         }
+        if !hasAppliedTrackPreferences && (!audios.isEmpty || !subs.isEmpty) {
+            hasAppliedTrackPreferences = true
+            if let audioPref = initialAudioPref,
+               let matched = MediaPlaybackPreferenceStore.matchTrack(audioPref, in: audios, preferExactID: preferExactTrackID),
+               matched.id != selectedAudio {
+                mpv_set_property_string(handle, "aid", "\(matched.id)")
+                selectedAudio = matched.id
+            }
+            if let subPref = initialSubtitlePref {
+                if subPref.isDisabled {
+                    if selectedSub != nil {
+                        mpv_set_property_string(handle, "sid", "no")
+                        selectedSub = nil
+                    }
+                } else if let matched = MediaPlaybackPreferenceStore.matchTrack(subPref, in: subs, preferExactID: preferExactTrackID),
+                          matched.id != selectedSub {
+                    mpv_set_property_string(handle, "sid", "\(matched.id)")
+                    selectedSub = matched.id
+                }
+            }
+        }
         DispatchQueue.main.async {
             self.state.audioTracks = audios
             self.state.subtitleTracks = subs
@@ -1171,36 +1642,61 @@ private final class LocalPlaybackChunkStore: @unchecked Sendable {
 }
 
 private final class LocalPlaybackProxy: @unchecked Sendable {
-    private let upstreamURL: URL
+    private var currentUpstreamURL: URL
     private let fileSize: Int64
     private let videoExt: String
     private let store: LocalPlaybackChunkStore
     private let prefetchAhead: Int
+    private let refreshUpstreamURL: (@Sendable () async -> URL?)?
     private let queue = DispatchQueue(label: "com.openlist.local-playback-proxy", qos: .userInitiated)
-    private let session: URLSession
+    private var currentSession: URLSession
     private let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
     private let lock = NSLock()
     private var listener: NWListener?
+    private var boundPort: UInt16 = 0
+    private var listenerAlive = false
+    private var isStopped = false
+    private var inflightRefreshTask: Task<URL?, Never>?
     private var activeHandlers: [UUID: LocalPlaybackConnHandler] = [:]
 
-    init(upstreamURL: URL, fileSize: Int64, fileName: String, chunkSize: Int64, maxChunks: Int, prefetchAhead: Int) {
-        if var comps = URLComponents(url: upstreamURL, resolvingAgainstBaseURL: false),
+    var isHealthy: Bool {
+        lock.withLock { !isStopped && listenerAlive && listener != nil }
+    }
+
+    private static func makeSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 120
+        cfg.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: cfg)
+    }
+
+    private static func normalizeLoopback(_ url: URL) -> URL {
+        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
            comps.host == "localhost" || comps.host == "127.0.0.1" {
             comps.host = "127.0.0.1"
-            self.upstreamURL = comps.url ?? upstreamURL
-        } else {
-            self.upstreamURL = upstreamURL
+            return comps.url ?? url
         }
+        return url
+    }
+
+    init(
+        upstreamURL: URL,
+        fileSize: Int64,
+        fileName: String,
+        chunkSize: Int64,
+        maxChunks: Int,
+        prefetchAhead: Int,
+        refreshUpstreamURL: (@Sendable () async -> URL?)? = nil
+    ) {
+        self.currentUpstreamURL = Self.normalizeLoopback(upstreamURL)
         self.fileSize = fileSize
         let rawExt = (fileName as NSString).pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
         self.videoExt = rawExt.isEmpty ? "mp4" : rawExt
         self.store = LocalPlaybackChunkStore(chunkSize: chunkSize, maxChunks: maxChunks)
         self.prefetchAhead = prefetchAhead
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 120
-        cfg.httpMaximumConnectionsPerHost = 6
-        self.session = URLSession(configuration: cfg)
+        self.refreshUpstreamURL = refreshUpstreamURL
+        self.currentSession = Self.makeSession()
     }
 
     func start() async throws -> URL {
@@ -1214,12 +1710,21 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
 
         let port: UInt16 = try await withCheckedThrowingContinuation { cont in
             let flag = ProxyResumeFlag()
-            nwListener.stateUpdateHandler = { state in
+            nwListener.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
-                    if let p = nwListener.port?.rawValue, flag.claim() { cont.resume(returning: p) }
+                    if let p = nwListener.port?.rawValue {
+                        self?.lock.withLock {
+                            self?.boundPort = p
+                            self?.listenerAlive = true
+                        }
+                        if flag.claim() { cont.resume(returning: p) }
+                    }
                 case .failed(let err):
+                    self?.lock.withLock { self?.listenerAlive = false }
                     if flag.claim() { cont.resume(throwing: err) }
+                case .cancelled:
+                    self?.lock.withLock { self?.listenerAlive = false }
                 default:
                     break
                 }
@@ -1232,24 +1737,112 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
 
         prewarm()
         guard let url = URL(string: "http://127.0.0.1:\(port)/stream/\(token)/video.\(videoExt)") else {
+            let fallback = lock.withLock { currentUpstreamURL }
             stop()
-            return upstreamURL
+            return fallback
         }
         return url
     }
 
+    /// Rebinds NWListener onto the exact same loopback port while keeping all cached 4 MB chunks intact.
+    func ensureListenerAliveOnForeground() async -> Bool {
+        let (stopped, healthy, port, deadListener, oldSession): (Bool, Bool, UInt16, NWListener?, URLSession?) = lock.withLock {
+            if isStopped { return (true, false, 0, nil, nil) }
+            if listenerAlive && listener != nil { return (false, true, boundPort, nil, nil) }
+            let curListener = listener
+            let curSession = currentSession
+            listener = nil
+            listenerAlive = false
+            currentSession = Self.makeSession()
+            return (false, false, boundPort, curListener, curSession)
+        }
+        if stopped { return false }
+        if healthy { return true }
+        guard port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+
+        deadListener?.cancel()
+        oldSession?.invalidateAndCancel()
+
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+        guard let nwListener = try? NWListener(using: params) else { return false }
+        let shouldCancel = lock.withLock { () -> Bool in
+            if isStopped { return true }
+            listener = nwListener
+            return false
+        }
+        if shouldCancel {
+            nwListener.cancel()
+            return false
+        }
+
+        return await withCheckedContinuation { cont in
+            let flag = ProxyResumeFlag()
+            nwListener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    self?.lock.withLock { self?.listenerAlive = true }
+                    if flag.claim() { cont.resume(returning: true) }
+                case .failed:
+                    self?.lock.withLock { self?.listenerAlive = false }
+                    if flag.claim() { cont.resume(returning: false) }
+                case .cancelled:
+                    self?.lock.withLock { self?.listenerAlive = false }
+                    if flag.claim() { cont.resume(returning: false) }
+                default:
+                    break
+                }
+            }
+            nwListener.newConnectionHandler = { [weak self] conn in
+                self?.serve(conn)
+            }
+            nwListener.start(queue: self.queue)
+        }
+    }
+
+    private func refreshUpstreamIfNeeded() async -> URL? {
+        guard let refresher = refreshUpstreamURL else { return nil }
+        let task: Task<URL?, Never>? = lock.withLock {
+            if isStopped { return nil }
+            if let existing = inflightRefreshTask { return existing }
+            let created = Task.detached(priority: .userInitiated) {
+                await refresher()
+            }
+            inflightRefreshTask = created
+            return created
+        }
+        guard let task else { return nil }
+        let refreshed = await task.value
+        lock.withLock {
+            inflightRefreshTask = nil
+            if let refreshed, !isStopped {
+                currentUpstreamURL = Self.normalizeLoopback(refreshed)
+            }
+        }
+        return refreshed.map(Self.normalizeLoopback)
+    }
+
     func stop() {
-        let (l, handlers) = lock.withLock { () -> (NWListener?, [LocalPlaybackConnHandler]) in
+        let (l, handlers, sess, refresh) = lock.withLock { () -> (NWListener?, [LocalPlaybackConnHandler], URLSession, Task<URL?, Never>?) in
+            isStopped = true
             let cur = listener
             let hs = Array(activeHandlers.values)
+            let s = currentSession
+            let r = inflightRefreshTask
             listener = nil
+            listenerAlive = false
+            inflightRefreshTask = nil
             activeHandlers.removeAll()
-            return (cur, hs)
+            return (cur, hs, s, r)
         }
+        refresh?.cancel()
         l?.cancel()
         handlers.forEach { $0.cancel() }
         store.reset()
-        session.invalidateAndCancel()
+        sess.invalidateAndCancel()
     }
 
     private func prewarm() {
@@ -1290,21 +1883,33 @@ private final class LocalPlaybackProxy: @unchecked Sendable {
         if let hit = store.cached(index) { return hit }
         let start = index * store.chunkSize
         let end = min(fileSize - 1, start + store.chunkSize - 1)
-        let upstream = upstreamURL
-        let sess = session
         let task = store.task(for: index) {
-            Task.detached(priority: .userInitiated) {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { throw CancellationError() }
                 let backoffs: [UInt64] = [0, 200_000_000, 500_000_000]
                 var lastErr: Error = URLError(.unknown)
+                var didRefreshURL = false
                 for delay in backoffs {
                     if Task.isCancelled { throw CancellationError() }
                     if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
                     if Task.isCancelled { throw CancellationError() }
+                    let (upstream, sess) = self.lock.withLock { (self.currentUpstreamURL, self.currentSession) }
                     do {
                         var req = URLRequest(url: upstream, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
                         req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
                         let (data, resp) = try await sess.data(for: req)
                         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                            if !didRefreshURL && (http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 410) {
+                                didRefreshURL = true
+                                if let refreshed = await self.refreshUpstreamIfNeeded() {
+                                    var retryReq = URLRequest(url: refreshed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                                    retryReq.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                                    let (retryData, retryResp) = try await sess.data(for: retryReq)
+                                    if let retryHTTP = retryResp as? HTTPURLResponse, retryHTTP.statusCode < 400, !retryData.isEmpty {
+                                        return retryData
+                                    }
+                                }
+                            }
                             throw URLError(.badServerResponse)
                         }
                         if !data.isEmpty { return data }

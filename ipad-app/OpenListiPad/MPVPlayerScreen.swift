@@ -457,14 +457,15 @@ struct MPVPlayerScreen: View {
         .statusBarHidden(!showControls)
         .onAppear {
             didDismiss = false
-            state.configureInitialAspectFill(for: item.videoPath)
+            state.configureInitialPreferences(for: item.videoPath)
             AppOrientationManager.shared.enterPlayerLandscape()
-            state.onProgressUpdate = { pos, dur, pushNow in
+            state.onProgressUpdate = { pos, dur, pushNow, useBgTask in
                 CloudSyncManager.shared.recordPlaybackProgress(
                     path: item.videoPath,
                     position: pos,
                     duration: dur,
-                    pushImmediately: pushNow
+                    pushImmediately: pushNow,
+                    useBackgroundTask: useBgTask
                 )
             }
             if item.initialPosition >= 3 {
@@ -915,13 +916,13 @@ struct MPVPlayerScreen: View {
         let boost = preBoostSpeed >= 2.0 ? 3.0 : 2.0
         activeBoostSpeed = boost
         isLongPressBoosting = true
-        state.setSpeed(boost)
+        state.setSpeed(boost, persist: false)
     }
 
     private func endLongPressBoost() {
         guard isLongPressBoosting else { return }
         isLongPressBoosting = false
-        state.setSpeed(preBoostSpeed)
+        state.setSpeed(preBoostSpeed, persist: false)
     }
 
     private func handleDoubleTap(at location: CGPoint, width: CGFloat) {

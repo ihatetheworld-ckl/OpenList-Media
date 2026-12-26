@@ -203,7 +203,7 @@ struct AppBootstrapRootView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active && server.isReady {
                 Task {
-                    try? await server.ensureRunning()
+                    try? await server.ensureHealthyOnForeground()
                     let beforeRev = sync.storageSyncRevision
                     await sync.syncIfSignedIn()
                     if sync.storageSyncRevision != beforeRev {

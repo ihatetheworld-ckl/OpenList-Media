@@ -191,6 +191,15 @@ final class OpenListServerManager: ObservableObject {
         }
     }
 
+    func ensureHealthyOnForeground() async throws {
+        if await ping() {
+            isReady = true
+            startupError = nil
+            return
+        }
+        try await ensureRunning(forceRestart: true)
+    }
+
     func ping() async -> Bool {
         let url = OpenListConstants.origin.appendingPathComponent("ping")
         var req = URLRequest(url: url, timeoutInterval: 0.6)
